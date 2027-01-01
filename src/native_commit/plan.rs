@@ -281,7 +281,7 @@ fn lock(repo: &git2::Repository) -> Result<IndexLock, Why> {
 }
 
 /// Whether nobody has locked the index. It leaves no file, whatever ends this process.
-fn is_not_locked(repo: &git2::Repository) -> Result<(), Why> {
+pub(super) fn is_not_locked(repo: &git2::Repository) -> Result<(), Why> {
     let lock = IndexLock::of(repo.path());
     match exists(&lock) {
         true => Err(Why::Locked(lock)),

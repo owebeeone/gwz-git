@@ -98,9 +98,10 @@ fn a_git_whose_system_files_are_absent_stays_native_unless_native_reads_one() {
     let bin = fake_git(&real(dir.path()).join("opt").join("homebrew"));
     let route = on_path(&lab, &bin).commit_route(&lab.path, "m");
     if git2::Config::find_system().is_ok() {
-        // libgit2 reads a system file this git does not: the CLI decides.
+        // libgit2 reads a system file of this machine that this git does not. What is in
+        // it decides, for which there are tests of `system_config`.
         assert!(
-            matches!(route, Route::Git(Why::SystemFile { .. })),
+            matches!(route, Route::Native | Route::Git(Why::SystemFile { .. })),
             "{route:?}"
         );
     } else {

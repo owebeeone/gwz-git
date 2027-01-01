@@ -96,6 +96,13 @@ pub fn ask(
     })
 }
 
+/// Fails if another command has locked the index of the repository at `path`, and names the
+/// file. Then nobody can commit there.
+pub fn index_is_free(path: &Path) -> Result<(), Error> {
+    let looked = plan::open(path).and_then(|repo| plan::is_not_locked(&repo));
+    decided(looked).map(drop)
+}
+
 /// A plan, or why only Git can do it. Fails if Git cannot do it either.
 fn decided<T>(planned: Result<T, Why>) -> Result<Result<T, Reason>, Error> {
     match planned {

@@ -1,7 +1,5 @@
 //! Forms of settings, messages and variables that Git reads in its own way.
 
-use std::fs;
-
 use super::compat::*;
 use super::support::*;
 use crate::native_commit::GitEnvironment;
@@ -104,6 +102,7 @@ fn messages_that_git_empties_or_cuts_give_the_same_as_git() {
 
 cfg_if::cfg_if! {
     if #[cfg(unix)] {
+        use std::fs;
         use std::os::unix::fs::symlink;
         use std::path::Path;
         use std::process::Command;
