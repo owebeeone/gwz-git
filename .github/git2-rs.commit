@@ -5,4 +5,4 @@
 # revision: a gwz-git commit that moves to newer git2-rs code moves this pin in
 # the same commit, to a git2-rs commit that is already pushed.
 # checkout-git2-rs.sh reads the first 40-hex line.
-7fc6eabd33be3488f2f241352f984504b47a788d
+292aff2e50423409c9007a2c0437e006780cca3e
