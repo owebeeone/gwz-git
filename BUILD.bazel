@@ -1,0 +1,17 @@
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+exports_files(["Cargo.toml"])
+
+# gwz-git: what GWZ does with a single Git repository, over libgit2.
+# Built from the gwz workspace root, whose MODULE.bazel applies; this repository has none.
+rust_library(
+    name = "gwz_git",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "@gwz_core_crates//:cfg-if",
+        "@gwz_git2//:git2",
+    ],
+    visibility = ["//visibility:public"],
+)
