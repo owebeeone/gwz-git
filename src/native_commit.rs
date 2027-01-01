@@ -27,6 +27,7 @@ mod verify;
 
 pub use environment::GitEnvironment;
 pub use reason::Reason;
+use reason::Why;
 
 cfg_if::cfg_if! {
     if #[cfg(test)] {
@@ -75,21 +76,37 @@ pub enum Request<'a> {
     },
 }
 
-/// Why only Git could serve the request now, if that is so. For a caller that has several
-/// repositories and wants to know of all before it changes the first.
-pub fn needs_git(
+/// What the request would come to now, without doing it: nothing is written. For a caller
+/// that has several repositories and wants to know of all before it changes the first.
+pub fn ask(
     environment: &GitEnvironment,
     path: &Path,
     request: Request<'_>,
-) -> Option<Reason> {
+) -> Result<Answer<()>, Error> {
     let planned = plan::open(path).and_then(|repo| match request {
-        Request::Commit { message } => plan::plan_commit(environment, &repo, message).map(drop),
+        Request::Commit { message } => plan::ask_commit(environment, &repo, message),
         Request::TagCreate { name, message } => {
             plan::plan_tag_create(environment, &repo, name, message).map(drop)
         }
         Request::TagDelete { name } => plan::plan_tag_delete(environment, &repo, name),
     });
-    planned.err().map(Reason)
+    decided(planned).map(|decided| match decided {
+        Ok(()) => Answer::Done(()),
+        Err(reason) => Answer::NeedsGit(reason),
+    })
+}
+
+/// A plan, or why only Git can do it. Fails if Git cannot do it either.
+fn decided<T>(planned: Result<T, Why>) -> Result<Result<T, Reason>, Error> {
+    match planned {
+        Ok(plan) => Ok(Ok(plan)),
+        Err(Why::Locked(lock)) => Err(Error::operation(format!(
+            "'{}' exists: another command is changing this repository, or one crashed; \
+             if none is running, remove the file",
+            lock.display()
+        ))),
+        Err(why) => Ok(Err(Reason(why))),
+    }
 }
 
 /// Commits the index of the repository at `path` and gives the new commit.
@@ -102,9 +119,9 @@ pub fn commit(
         let plan = plan::plan_commit(environment, &repo, message)?;
         Ok((repo, plan))
     });
-    let (repo, plan) = match planned {
+    let (repo, plan) = match decided(planned)? {
         Ok(planned) => planned,
-        Err(why) => return Ok(Answer::NeedsGit(Reason(why))),
+        Err(reason) => return Ok(Answer::NeedsGit(reason)),
     };
     let id = ObjectId::from_git2(exec::commit(&repo, plan)?);
     if verify::head_after(path, "commit")? != Some(id) {
@@ -124,9 +141,9 @@ pub fn tag_create(
         let plan = plan::plan_tag_create(environment, &repo, name, message)?;
         Ok((repo, plan))
     });
-    let (repo, plan) = match planned {
+    let (repo, plan) = match decided(planned)? {
         Ok(planned) => planned,
-        Err(why) => return Ok(Answer::NeedsGit(Reason(why))),
+        Err(reason) => return Ok(Answer::NeedsGit(reason)),
     };
     exec::tag_create(&repo, name, plan)?;
     verify::tag_created(path, name).map(Answer::Done)
@@ -142,9 +159,9 @@ pub fn tag_delete(
         plan::plan_tag_delete(environment, &repo, name)?;
         Ok(repo)
     });
-    let repo = match planned {
+    let repo = match decided(planned)? {
         Ok(repo) => repo,
-        Err(why) => return Ok(Answer::NeedsGit(Reason(why))),
+        Err(reason) => return Ok(Answer::NeedsGit(reason)),
     };
     exec::tag_delete(&repo, name)?;
     verify::tag_deleted(path, name).map(Answer::Done)

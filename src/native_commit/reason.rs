@@ -31,6 +31,8 @@ pub(super) enum Why {
     /// The state file of a merge, cherry-pick, revert, rebase or bisect.
     InProgress(&'static str),
     IndexState(&'static str),
+    /// By this file. Git cannot do it either, so this is never a [`Reason`].
+    Locked(PathBuf),
     Identity(IdentRefusal),
     Message(&'static str),
     TagName,
@@ -54,6 +56,7 @@ impl fmt::Display for Reason {
             Why::Signing(what) => write!(f, "{what} asks for a signature"),
             Why::InProgress(what) => write!(f, "an operation is in progress ({what})"),
             Why::IndexState(what) => write!(f, "of the state of the index: {what}"),
+            Why::Locked(path) => write!(f, "{} exists", path.display()),
             Why::Identity(IdentRefusal::NotExplicit(what)) => {
                 write!(f, "the {what} is not set in Git's configuration")
             }

@@ -125,7 +125,7 @@ pub(super) fn commit_at(
     mut plan: CommitPlan,
     clock: Clock<'_>,
 ) -> Result<git2::Oid, Error> {
-    let tree_id = plan.staged.index.write_tree().map_err(git_error)?;
+    let tree_id = plan.index.write_tree().map_err(git_error)?;
     let tree = repo.find_tree(tree_id).map_err(git_error)?;
 
     let (reference, tip) = match &plan.head {

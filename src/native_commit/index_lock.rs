@@ -10,9 +10,14 @@ use std::path::{Path, PathBuf};
 pub(super) struct IndexLock(PathBuf);
 
 impl IndexLock {
+    /// Where the lock of the repository with `git_dir` is.
+    pub(super) fn of(git_dir: &Path) -> PathBuf {
+        git_dir.join("index.lock")
+    }
+
     /// Fails if another command has the lock.
     pub(super) fn take(git_dir: &Path) -> io::Result<Self> {
-        let path = git_dir.join("index.lock");
+        let path = Self::of(git_dir);
         let new = OpenOptions::new().write(true).create_new(true).open(&path);
         new.map(|_| Self(path))
     }

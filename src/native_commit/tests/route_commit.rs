@@ -4,8 +4,8 @@ use std::fs;
 
 use super::compat::*;
 use super::support::*;
-use crate::native_commit::GitEnvironment;
 use crate::native_commit::reason::Why;
+use crate::native_commit::{self, Answer, GitEnvironment, Request};
 
 fn is_cli(route: &Route, expected: &Why) -> bool {
     matches!(route, Route::Git(reason) if reason == expected)
@@ -288,11 +288,37 @@ fn an_index_lock_is_refused_like_git() {
     let lab = lab();
     lab.stage_change();
     fs::write(lab.path.join(".git/index.lock"), "").unwrap();
-    assert!(is_cli(&lab.commit_route(), &Why::IndexState("index.lock")));
     let before = lab.head();
     let error = lab.backend.commit(&lab.path, "locked").unwrap_err();
     assert_eq!(error.code, super::compat::ErrorCode::GitCommandFailed);
     assert_eq!(lab.head(), before);
+    // Without Git it is the same, so the answer is not that Git is needed.
+    let request = Request::Commit { message: "locked" };
+    let asked = native_commit::ask(&lab.backend.environment, &lab.path, request).unwrap_err();
+    for said in [error.message, asked.to_string()] {
+        assert!(said.contains("index.lock' exists"), "{said}");
+    }
+}
+
+/// Who only asks leaves no lock if it is ended, as it takes none.
+#[test]
+fn asking_writes_nothing() {
+    hermetic!();
+    let lab = lab();
+    lab.stage_change();
+    let changed = || {
+        fs::metadata(lab.path.join(".git"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let before = changed();
+    for (message, answer) in [("yes", true), ("nul\0", false)] {
+        let request = Request::Commit { message };
+        let asked = native_commit::ask(&lab.backend.environment, &lab.path, request).unwrap();
+        assert_eq!(asked == Answer::Done(()), answer);
+    }
+    assert_eq!(changed(), before);
 }
 
 #[test]

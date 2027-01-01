@@ -50,6 +50,8 @@ fn a_condition_with_another_home_is_for_git() {
     for (folder, native) in [
         ("~/x/", cfg!(unix)),
         ("./x/", cfg!(unix)),
+        ("", false),
+        ("~//x/", false),
         ("~", false),
         ("~someone/x/", false),
         ("%(prefix)/x/", false),

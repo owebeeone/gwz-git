@@ -5,6 +5,7 @@
 //! them changes the repository.
 
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use super::config_view::{ConfigView, Flag};
@@ -34,13 +35,9 @@ pub(super) struct CommitPlan {
     pub(super) author: Ident,
     pub(super) committer: Ident,
     pub(super) head: HeadState,
-    pub(super) staged: Staged,
-}
-
-/// The index, which stays as it was read until this is dropped.
-pub(super) struct Staged {
+    /// It stays as it was read until `_lock` is dropped.
     pub(super) index: git2::Index,
-    _lock: IndexLock,
+    _lock: Option<IndexLock>,
 }
 
 /// Everything a tag creation needs.
@@ -136,12 +133,17 @@ fn common(env: &GitEnvironment, repo: &git2::Repository) -> Result<ConfigView, W
     }
     for name in conditions {
         let condition = name.trim_start_matches("includeif.");
+        let condition = condition.strip_suffix(".path").unwrap_or(condition);
         let folder = condition
             .strip_prefix("gitdir:")
             .or_else(|| condition.strip_prefix("gitdir/i:"));
-        // Of the names that Git expands, libgit2 knows `~/`.
+        // Of the names that Git expands, libgit2 knows `~/`. Without a name the condition
+        // is always true for Git, and with `~//` never.
         let usual = |folder: &str| {
-            !folder.starts_with("%(") && (!folder.starts_with('~') || folder.starts_with("~/"))
+            !folder.is_empty()
+                && !folder.starts_with("%(")
+                && !folder.starts_with("~//")
+                && (!folder.starts_with('~') || folder.starts_with("~/"))
         };
         if !folder.is_some_and(usual) {
             return Err(Why::Config("an unusual condition of includeIf"));
@@ -270,10 +272,24 @@ fn in_progress(repo: &git2::Repository) -> Result<(), Why> {
 
 const ENTRY_INTENT_TO_ADD: u16 = 1 << 13;
 
-/// The index, locked first: what is read later, HEAD above all, is not older then.
-fn staged(repo: &git2::Repository) -> Result<Staged, Why> {
-    // If this fails, so does Git, and says why.
-    let lock = IndexLock::take(repo.path()).map_err(|_| Why::IndexState("index.lock"))?;
+/// Locks the index.
+fn lock(repo: &git2::Repository) -> Result<IndexLock, Why> {
+    IndexLock::take(repo.path()).map_err(|error| match error.kind() {
+        ErrorKind::AlreadyExists => Why::Locked(IndexLock::of(repo.path())),
+        _ => Why::IndexState("index.lock cannot be made"),
+    })
+}
+
+/// Whether nobody has locked the index. It leaves no file, whatever ends this process.
+fn is_not_locked(repo: &git2::Repository) -> Result<(), Why> {
+    let lock = IndexLock::of(repo.path());
+    match exists(&lock) {
+        true => Err(Why::Locked(lock)),
+        false => Ok(()),
+    }
+}
+
+fn staged(repo: &git2::Repository) -> Result<git2::Index, Why> {
     let unreadable = |_| Why::IndexState("unreadable");
     let mut index = repo.index().map_err(unreadable)?;
     index.read(true).map_err(unreadable)?;
@@ -286,7 +302,7 @@ fn staged(repo: &git2::Repository) -> Result<Staged, Why> {
     {
         return Err(Why::IndexState("intent-to-add entry"));
     }
-    Ok(Staged { index, _lock: lock })
+    Ok(index)
 }
 
 fn identity(env: &GitEnvironment, config: &ConfigView, role: Role) -> Result<Ident, Why> {
@@ -300,19 +316,40 @@ fn comment_style_check(config: &ConfigView) -> Result<(), Why> {
     Ok(())
 }
 
-/// Decide a commit of the index. `Ok` carries everything the run needs.
+/// Decide a commit of the index. `Ok` carries everything the run needs, and the lock.
 pub(super) fn plan_commit(
     env: &GitEnvironment,
     repo: &git2::Repository,
+    message: &str,
+) -> Result<CommitPlan, Why> {
+    commit_plan(env, repo, message, || lock(repo).map(Some))
+}
+
+/// What `plan_commit` would say now.
+pub(super) fn ask_commit(
+    env: &GitEnvironment,
+    repo: &git2::Repository,
+    message: &str,
+) -> Result<(), Why> {
+    commit_plan(env, repo, message, || is_not_locked(repo).map(|()| None)).map(drop)
+}
+
+fn commit_plan(
+    env: &GitEnvironment,
+    repo: &git2::Repository,
     raw_message: &str,
+    lock: impl FnOnce() -> Result<Option<IndexLock>, Why>,
 ) -> Result<CommitPlan, Why> {
     let config = common(env, repo)?;
     if config.flag("commit.gpgSign").may_be_true() {
         return Err(Why::Signing("commit.gpgSign"));
     }
     hook_check(repo, &config, COMMIT_HOOKS)?;
+    // First the lock: what is read after it, a merge in progress and HEAD too, is not older
+    // than the index.
+    let lock = lock()?;
     in_progress(repo)?;
-    let staged = staged(repo)?;
+    let index = staged(repo)?;
     if raw_message.contains('\0') {
         return Err(Why::Message("NUL byte"));
     }
@@ -348,7 +385,8 @@ pub(super) fn plan_commit(
         author,
         committer,
         head,
-        staged,
+        index,
+        _lock: lock,
     })
 }
 
