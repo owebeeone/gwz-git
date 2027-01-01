@@ -18,6 +18,7 @@ mod environment;
 mod exec;
 mod hooks;
 mod ident;
+mod index_lock;
 mod message;
 mod plan;
 mod reason;
@@ -50,6 +51,45 @@ pub struct TagOutcome {
     pub name: String,
     /// The commit that it leads to, also through an annotation.
     pub commit: ObjectId,
+}
+
+/// What a caller can ask for.
+#[derive(Clone, Copy, Debug)]
+pub enum Request<'a> {
+    /// [`commit`].
+    Commit {
+        /// The message.
+        message: &'a str,
+    },
+    /// [`tag_create`].
+    TagCreate {
+        /// The name of the tag.
+        name: &'a str,
+        /// That of an annotated tag.
+        message: Option<&'a str>,
+    },
+    /// [`tag_delete`].
+    TagDelete {
+        /// The name of the tag.
+        name: &'a str,
+    },
+}
+
+/// Why only Git could serve the request now, if that is so. For a caller that has several
+/// repositories and wants to know of all before it changes the first.
+pub fn needs_git(
+    environment: &GitEnvironment,
+    path: &Path,
+    request: Request<'_>,
+) -> Option<Reason> {
+    let planned = plan::open(path).and_then(|repo| match request {
+        Request::Commit { message } => plan::plan_commit(environment, &repo, message).map(drop),
+        Request::TagCreate { name, message } => {
+            plan::plan_tag_create(environment, &repo, name, message).map(drop)
+        }
+        Request::TagDelete { name } => plan::plan_tag_delete(environment, &repo, name),
+    });
+    planned.err().map(Reason)
 }
 
 /// Commits the index of the repository at `path` and gives the new commit.

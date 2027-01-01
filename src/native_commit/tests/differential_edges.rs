@@ -41,42 +41,151 @@ fn a_held_tag_lock_fails_like_git() {
     assert!(matches!(twin.tag_create("locked", None), Outcome::Done(_)));
 }
 
+/// Git in the repository of `lab`: whether it worked, and what it said.
+fn tries(lab: &Lab, arguments: &[&str]) -> (bool, String) {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&lab.path)
+        .args(arguments)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output.status.success(), said)
+}
+
+/// Else such a command could change the index and HEAD between the reading of the two, and
+/// the commit would undo its work.
 #[test]
-fn a_branch_that_moves_after_the_plan_is_refused_without_moving_it_back() {
+fn from_the_plan_to_the_commit_no_command_of_git_changes_the_index() {
     hermetic!();
     let lab = lab();
+    git(&lab.path, &["branch", "other"]);
     lab.stage_change();
     let repo = plan::open(&lab.path).unwrap();
-    let plan = plan::plan_commit(&lab.backend.environment, &repo, "late")
+    let plan = plan::plan_commit(&lab.backend.environment, &repo, "mine")
         .unwrap_or_else(|reason| panic!("plan refused: {reason:?}"));
-    git(
-        &lab.path,
-        &["commit", "-q", "--allow-empty", "-m", "raced ahead"],
-    );
-    let raced = lab.head();
-    let error = exec::commit(&repo, plan).map_err(model_error).unwrap_err();
-    assert_eq!(error.code, ErrorCode::GitCommandFailed);
-    assert_eq!(lab.head(), raced, "the racing commit stays");
+    let before = lab.head();
+    for arguments in [
+        &["commit", "-q", "-a", "-m", "theirs"][..],
+        &["switch", "-q", "other"],
+        &["add", "-A"],
+    ] {
+        let (worked, said) = tries(&lab, arguments);
+        assert!(
+            !worked && said.contains("index.lock"),
+            "{arguments:?}: {said}"
+        );
+    }
+    let id = exec::commit(&repo, plan).unwrap();
+    assert_eq!(lab.head(), id.to_string());
+    assert_eq!(git(&lab.path, &["rev-parse", "HEAD~1"]), before);
+    assert!(!lab.path.join(".git/index.lock").exists());
+    // Also when only Git can do it, or nobody.
+    assert!(lab.backend.commit(&lab.path, "nothing is staged").is_err());
+    assert!(!lab.path.join(".git/index.lock").exists());
+}
+
+/// `git reset --soft` and `git update-ref` need no lock on the index.
+#[test]
+fn a_branch_or_head_that_moves_after_the_plan_stays_where_it_is() {
+    hermetic!();
+    let moves: [&dyn Fn(&Lab); 3] = [
+        &|lab| {
+            let tree = git(&lab.path, &["rev-parse", "HEAD^{tree}"]);
+            let commit = git(
+                &lab.path,
+                &["commit-tree", "-m", "ahead", "-p", "HEAD", &tree],
+            );
+            git(&lab.path, &["update-ref", "refs/heads/main", &commit]);
+        },
+        &|lab| {
+            git(&lab.path, &["branch", "other"]);
+            git(&lab.path, &["symbolic-ref", "HEAD", "refs/heads/other"]);
+        },
+        &|lab| fs::write(lab.path.join(".git/HEAD.lock"), "").unwrap(),
+    ];
+    for (number, changes) in moves.iter().enumerate() {
+        let lab = lab();
+        lab.stage_change();
+        let repo = plan::open(&lab.path).unwrap();
+        let plan = plan::plan_commit(&lab.backend.environment, &repo, "late")
+            .unwrap_or_else(|reason| panic!("plan refused: {reason:?}"));
+        changes(&lab);
+        let state = || git(&lab.path, &["for-each-ref"]) + &lab.head();
+        let before = state();
+        let error = exec::commit(&repo, plan).map_err(model_error).unwrap_err();
+        assert_eq!(error.code, ErrorCode::GitCommandFailed, "{number}");
+        assert_eq!(state(), before, "{number}");
+    }
 }
 
 #[test]
-fn an_index_lock_taken_after_the_plan_is_refused() {
+fn a_held_head_lock_fails_like_git() {
     hermetic!();
-    let lab = lab();
-    lab.stage_change();
-    let repo = plan::open(&lab.path).unwrap();
-    let plan = plan::plan_commit(&lab.backend.environment, &repo, "late")
-        .unwrap_or_else(|reason| panic!("plan refused: {reason:?}"));
-    fs::write(lab.path.join(".git/index.lock"), "").unwrap();
-    let before = lab.head();
+    let twin = twin(seeded);
+    twin.both(|path| {
+        write(path, "tracked.txt", "locked out\n");
+        git(path, &["add", "tracked.txt"]);
+        fs::write(path.join(".git/HEAD.lock"), "").unwrap();
+    });
     assert_eq!(
-        exec::commit(&repo, plan)
-            .map_err(model_error)
-            .unwrap_err()
-            .code,
-        ErrorCode::GitCommandFailed
+        twin.commit("locked"),
+        Outcome::Failed(ErrorCode::GitCommandFailed)
     );
-    assert_eq!(lab.head(), before);
+}
+
+/// A name cannot be a reference and the folder of another, also if the other is packed.
+#[test]
+fn a_name_that_conflicts_with_another_fails_like_git() {
+    hermetic!();
+    for (there, new) in [
+        ("v1", "v1/rc1"),
+        ("v1/rc1", "v1"),
+        ("a/b/c", "a/b"),
+        ("a", "a/b/c"),
+    ] {
+        for packed in [true, false] {
+            for message in [None, Some("note")] {
+                let twin = twin(seeded);
+                twin.both(|path| {
+                    git(path, &["tag", there]);
+                    if packed {
+                        git(path, &["pack-refs", "--all"]);
+                    }
+                });
+                assert_eq!(
+                    twin.tag_create(new, message),
+                    Outcome::Failed(ErrorCode::GitCommandFailed),
+                    "{new} beside {there}, packed: {packed}"
+                );
+                let free = format!("{there}-more");
+                assert!(matches!(twin.tag_create(&free, message), Outcome::Done(_)));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_first_commit_on_a_name_that_conflicts_with_a_packed_branch_fails_like_git() {
+    hermetic!();
+    for (there, new) in [("main", "main/sub"), ("topic/one", "topic")] {
+        let twin = twin(|path| {
+            seeded(path);
+            git(path, &["branch", "-f", "topic/one"]);
+            git(path, &["pack-refs", "--all"]);
+            git(path, &["config", "core.logAllRefUpdates", "true"]);
+            fs::remove_dir_all(path.join(".git/logs")).unwrap();
+            git(
+                path,
+                &["symbolic-ref", "HEAD", &format!("refs/heads/{new}")],
+            );
+        });
+        assert_eq!(
+            twin.commit("first here"),
+            Outcome::Failed(ErrorCode::GitCommandFailed),
+            "{new} beside {there}"
+        );
+    }
 }
 
 /// What the tag `name` points at, or `None` when there is no such tag.

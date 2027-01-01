@@ -27,10 +27,14 @@ cfg_if::cfg_if! {
 
         /// Git ignores a hook that is not executable. An entry that cannot be
         /// read for any other reason than being absent counts as a hook.
+        /// Hooks are often turned off with `/dev/null` for their directory.
         fn hook_present(path: &Path) -> bool {
             match std::fs::metadata(path) {
                 Ok(meta) => meta.permissions().mode() & 0o111 != 0,
-                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                Err(error) => !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ),
             }
         }
     } else {
@@ -89,7 +93,8 @@ pub(super) fn hook_directories(
         if raw.starts_with('~') && expanded.is_none() {
             return Err(HooksPathError::Unsupported);
         }
-        if raw.contains("%(prefix)") {
+        // `:(optional)`, and whatever else Git may put before a path.
+        if raw.contains("%(prefix)") || raw.starts_with(":(") {
             return Err(HooksPathError::Unsupported);
         }
         let path = expanded.unwrap_or_else(|| PathBuf::from(raw));
@@ -147,7 +152,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(relative, vec![PathBuf::from("/w/.githooks")]);
-        for odd in ["", "~someone/hooks", "%(prefix)/hooks"] {
+        for odd in ["", "~someone/hooks", "%(prefix)/hooks", ":(optional)hooks"] {
             assert_eq!(
                 hook_directories(
                     Some(odd),

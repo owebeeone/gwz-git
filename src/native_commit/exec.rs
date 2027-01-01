@@ -48,8 +48,36 @@ fn signatures<const N: usize>(
         .map_err(|_| failed("signatures do not match identities"))
 }
 
-/// Lock `reference`, check it still holds `expected`, and move it to `target`
-/// with a reflog line written under `who`.
+/// Fails if the name of a reference is a folder in the name of `reference`, or the other
+/// way round. libgit2 checks it for writes outside a transaction only.
+fn name_is_free(repo: &git2::Repository, reference: &str) -> Result<(), Error> {
+    let conflict = |other: &str| {
+        failed(format!(
+            "cannot lock ref '{reference}': '{other}' exists; cannot create '{reference}'"
+        ))
+    };
+    // No reference is called `refs` or `refs/tags`.
+    for (end, _) in reference.match_indices('/').skip(2) {
+        let folder = &reference[..end];
+        match repo.find_reference(folder) {
+            Ok(_) => return Err(conflict(folder)),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+            Err(error) => return Err(git_error(error)),
+        }
+    }
+    let mut below = repo
+        .references_glob(&format!("{reference}/*"))
+        .map_err(git_error)?;
+    match below.names().next() {
+        None => Ok(()),
+        Some(Ok(name)) => Err(conflict(name)),
+        Some(Err(error)) => Err(git_error(error)),
+    }
+}
+
+/// Lock HEAD and `reference`, check that HEAD still leads there and that it
+/// still holds `expected`, and move it to `target` with a reflog line written
+/// under `who`.
 fn move_reference(
     repo: &git2::Repository,
     reference: &str,
@@ -59,7 +87,14 @@ fn move_reference(
     log: &str,
 ) -> Result<(), Error> {
     let mut transaction = repo.transaction().map_err(git_error)?;
+    if reference != "HEAD" {
+        transaction.lock_ref("HEAD").map_err(git_error)?;
+    }
     transaction.lock_ref(reference).map_err(git_error)?;
+    let head = repo.find_reference("HEAD").map_err(git_error)?;
+    if head.symbolic_target().map_err(git_error)?.unwrap_or("HEAD") != reference {
+        return Err(failed("HEAD changed while the commit was made"));
+    }
     let observed = match repo.find_reference(reference) {
         Ok(found) => found.target(),
         Err(error) if error.code() == git2::ErrorCode::NotFound => None,
@@ -69,6 +104,9 @@ fn move_reference(
         return Err(failed(format!(
             "'{reference}' changed while the commit was made"
         )));
+    }
+    if expected.is_none() {
+        name_is_free(repo, reference)?;
     }
     transaction
         .set_target(reference, target, Some(who), log)
@@ -84,22 +122,10 @@ pub(super) fn commit(repo: &git2::Repository, plan: CommitPlan) -> Result<git2::
 /// `commit`, with the clock the dates of an identity without one come from.
 pub(super) fn commit_at(
     repo: &git2::Repository,
-    plan: CommitPlan,
+    mut plan: CommitPlan,
     clock: Clock<'_>,
 ) -> Result<git2::Oid, Error> {
-    let mut index = repo.index().map_err(git_error)?;
-    let lock = index.path().map(|path| {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".lock");
-        std::path::PathBuf::from(name)
-    });
-    if let Some(lock) = lock.filter(|path| path.exists()) {
-        return Err(failed(format!(
-            "Unable to create '{}': File exists.",
-            lock.display()
-        )));
-    }
-    let tree_id = index.write_tree().map_err(git_error)?;
+    let tree_id = plan.staged.index.write_tree().map_err(git_error)?;
     let tree = repo.find_tree(tree_id).map_err(git_error)?;
 
     let (reference, tip) = match &plan.head {
@@ -183,6 +209,7 @@ pub(super) fn tag_create_observed(
         Err(error) if error.code() == git2::ErrorCode::NotFound => {}
         Err(error) => return Err(git_error(error)),
     }
+    name_is_free(repo, &reference)?;
     transaction
         .set_target(&reference, id, None, "")
         .map_err(git_error)?;

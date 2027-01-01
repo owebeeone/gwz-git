@@ -37,6 +37,18 @@ impl Cleanup {
 /// are unset.
 const COMMENT: char = '#';
 
+/// A line with this and with `commit.verbose` ends the message for Git.
+pub(super) const SCISSORS: &str = "------------------------ >8 ------------------------";
+
+/// Whether Git takes the message that is left for an empty one: a signed-off-by line says
+/// nothing of its own.
+pub(super) fn says_nothing(message: &str, mode: Cleanup) -> bool {
+    let signed_off = |line: &str| mode != Cleanup::Verbatim && line.starts_with("Signed-off-by: ");
+    message
+        .lines()
+        .all(|line| line.trim().is_empty() || signed_off(line))
+}
+
 /// The characters Git's `isspace` accepts.
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')

@@ -37,8 +37,8 @@ const IRRELEVANT_PREFIXES: &[&str] = &[
 ];
 
 /// Other variables kept: the search path that leads to `git`, and
-/// where Windows keeps Git's machine-wide configuration.
-const SYSTEM_PATHS: &[&str] = &["PATH", "PROGRAMDATA"];
+/// where Git's configuration of the machine (on Windows) and of the user is.
+const SYSTEM_PATHS: &[&str] = &["PATH", "PROGRAMDATA", "HOME", "XDG_CONFIG_HOME"];
 
 /// Variables that are read here.
 const READ_NAMES: &[&str] = &[
@@ -53,7 +53,8 @@ const READ_NAMES: &[&str] = &[
     "GIT_CONFIG_NOSYSTEM",
 ];
 
-/// A snapshot of the `GIT_*` variables, `EMAIL`, `PATH` and `PROGRAMDATA`.
+/// A snapshot of the `GIT_*` variables, `EMAIL`, `PATH`, `PROGRAMDATA`, `HOME` and
+/// `XDG_CONFIG_HOME`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GitEnvironment {
     vars: BTreeMap<String, OsString>,
@@ -125,12 +126,12 @@ mod tests {
     fn only_git_variables_and_email_are_kept_in_upper_case() {
         let env = GitEnvironment::from_vars([
             ("git_author_name", "A"),
-            ("HOME", "/home/x"),
+            ("USER", "x"),
             ("EMAIL", "e@x"),
             ("PATH", "/bin"),
         ]);
         assert_eq!(env.get("GIT_AUTHOR_NAME"), Some(OsStr::new("A")));
-        assert_eq!(env.get("HOME"), None);
+        assert_eq!(env.get("USER"), None);
         assert_eq!(env.get("PATH"), Some(OsStr::new("/bin")));
         assert_eq!(env.unsupported(), None, "PATH is read, not refused");
         assert!(env.contains("EMAIL"));

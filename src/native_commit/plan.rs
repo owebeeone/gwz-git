@@ -4,12 +4,14 @@
 //! otherwise than Git. Every refusal names its reason. The checks read; none of
 //! them changes the repository.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use super::config_view::{ConfigView, Flag};
 use super::environment::GitEnvironment;
 use super::hooks::{self, COMMIT_HOOKS, TAG_HOOKS};
 use super::ident::{self, Ident, Role};
+use super::index_lock::IndexLock;
 use super::message::{self, Cleanup};
 use super::reason::Why;
 use super::system_config;
@@ -32,6 +34,13 @@ pub(super) struct CommitPlan {
     pub(super) author: Ident,
     pub(super) committer: Ident,
     pub(super) head: HeadState,
+    pub(super) staged: Staged,
+}
+
+/// The index, which stays as it was read until this is dropped.
+pub(super) struct Staged {
+    pub(super) index: git2::Index,
+    _lock: IndexLock,
 }
 
 /// Everything a tag creation needs.
@@ -70,6 +79,17 @@ cfg_if::cfg_if! {
 fn common(env: &GitEnvironment, repo: &git2::Repository) -> Result<ConfigView, Why> {
     if let Some(name) = env.unsupported() {
         return Err(Why::Environment(name.to_owned()));
+    }
+    // Git takes some of these for not set when they are empty, and libgit2 others.
+    for name in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+    ] {
+        if env.get(name).is_some_and(OsStr::is_empty) {
+            return Err(Why::Environment(format!("an empty {name}")));
+        }
     }
     if env.contains("GIT_CONFIG_GLOBAL") && git2::Config::find_xdg().is_ok() {
         return Err(Why::Environment(
@@ -116,7 +136,14 @@ fn common(env: &GitEnvironment, repo: &git2::Repository) -> Result<ConfigView, W
     }
     for name in conditions {
         let condition = name.trim_start_matches("includeif.");
-        if !(condition.starts_with("gitdir:") || condition.starts_with("gitdir/i:")) {
+        let folder = condition
+            .strip_prefix("gitdir:")
+            .or_else(|| condition.strip_prefix("gitdir/i:"));
+        // Of the names that Git expands, libgit2 knows `~/`.
+        let usual = |folder: &str| {
+            !folder.starts_with("%(") && (!folder.starts_with('~') || folder.starts_with("~/"))
+        };
+        if !folder.is_some_and(usual) {
             return Err(Why::Config("an unusual condition of includeIf"));
         }
     }
@@ -126,7 +153,7 @@ fn common(env: &GitEnvironment, repo: &git2::Repository) -> Result<ConfigView, W
 
 /// libgit2 expands an `include.path` that is absolute, relative (to the
 /// including file) or begins with `~/`, and silently ignores the other forms
-/// Git reads (`~user/`, `%(prefix)/`). A file it ignores can set hooks or
+/// Git reads (`~user/`, `%(prefix)/`, `:(optional)`). A file it ignores can set hooks or
 /// signing, so such a path is Git's to read.
 fn include_paths(config: &ConfigView) -> Result<(), Why> {
     let paths = config
@@ -136,7 +163,9 @@ fn include_paths(config: &ConfigView) -> Result<(), Why> {
         let expanded = match value.as_deref() {
             None | Some("") => false,
             Some(path) => {
-                !path.starts_with("%(") && (!path.starts_with('~') || path.starts_with("~/"))
+                !path.starts_with("%(")
+                    && !path.starts_with(":(")
+                    && (!path.starts_with('~') || path.starts_with("~/"))
             }
         };
         if !expanded {
@@ -241,16 +270,23 @@ fn in_progress(repo: &git2::Repository) -> Result<(), Why> {
 
 const ENTRY_INTENT_TO_ADD: u16 = 1 << 13;
 
-fn index_check(repo: &git2::Repository) -> Result<(), Why> {
-    let index = repo.index().map_err(|_| Why::IndexState("unreadable"))?;
+/// The index, locked first: what is read later, HEAD above all, is not older then.
+fn staged(repo: &git2::Repository) -> Result<Staged, Why> {
+    // If this fails, so does Git, and says why.
+    let lock = IndexLock::take(repo.path()).map_err(|_| Why::IndexState("index.lock"))?;
+    let unreadable = |_| Why::IndexState("unreadable");
+    let mut index = repo.index().map_err(unreadable)?;
+    index.read(true).map_err(unreadable)?;
     if index.has_conflicts() {
         return Err(Why::IndexState("unmerged entries"));
     }
-    let mut entries = index.iter();
-    if entries.any(|entry| entry.flags_extended & ENTRY_INTENT_TO_ADD != 0) {
+    if index
+        .iter()
+        .any(|entry| entry.flags_extended & ENTRY_INTENT_TO_ADD != 0)
+    {
         return Err(Why::IndexState("intent-to-add entry"));
     }
-    Ok(())
+    Ok(Staged { index, _lock: lock })
 }
 
 fn identity(env: &GitEnvironment, config: &ConfigView, role: Role) -> Result<Ident, Why> {
@@ -276,11 +312,7 @@ pub(super) fn plan_commit(
     }
     hook_check(repo, &config, COMMIT_HOOKS)?;
     in_progress(repo)?;
-    index_check(repo)?;
-    if exists(&repo.path().join("index.lock")) {
-        // Git refuses with the lock error; so let it say that.
-        return Err(Why::IndexState("index.lock"));
-    }
+    let staged = staged(repo)?;
     if raw_message.contains('\0') {
         return Err(Why::Message("NUL byte"));
     }
@@ -302,8 +334,11 @@ pub(super) fn plan_commit(
         comment_style_check(&config)?;
     }
     let message = message::clean_commit_message(raw_message, cleanup);
-    if message.trim().is_empty() {
+    if message::says_nothing(&message, cleanup) {
         return Err(Why::Message("empty after cleanup"));
+    }
+    if config.flag("commit.verbose").may_be_true() && message.contains(message::SCISSORS) {
+        return Err(Why::Message("a scissors line"));
     }
     let author = identity(env, &config, Role::Author)?;
     let committer = identity(env, &config, Role::Committer)?;
@@ -313,6 +348,7 @@ pub(super) fn plan_commit(
         author,
         committer,
         head,
+        staged,
     })
 }
 

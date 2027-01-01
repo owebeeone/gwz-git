@@ -28,5 +28,6 @@ mod real_git;
 mod reasons;
 mod route_commit;
 mod route_config;
+mod route_forms;
 mod route_tag;
 mod verify;
