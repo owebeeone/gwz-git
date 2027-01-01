@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "gwz-git2"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
  "bitflags",
  "gwz-libgit2-sys",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "gwz-libgit2-sys"
-version = "0.18.8+1.9.7"
+version = "0.18.9+1.9.7"
 dependencies = [
  "cc",
  "libc",
