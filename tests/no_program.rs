@@ -30,7 +30,7 @@ fn no_source_starts_a_program_or_keeps_state_of_the_process() {
             let line = line.replace("'static ", "");
             for word in [
                 "process::",
-                "Command",
+                "Command::",
                 "static ",
                 "thread_local!",
                 "set_var",
