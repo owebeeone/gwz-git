@@ -67,7 +67,7 @@ pub(super) fn firing_hook(directories: &[PathBuf], names: &[&str]) -> Option<Str
 /// Why the hooks directory cannot be told.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum HooksPathError {
-    /// The value is empty, or a form native does not expand (`~user/`).
+    /// The value is empty, or a form that is not expanded here (`~user/`).
     Unsupported,
 }
 

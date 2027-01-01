@@ -1,11 +1,10 @@
-//! The native commit and tag runs, over libgit2 and a decided plan.
+//! The commit and tag runs, over libgit2 and a decided plan.
 
 use crate::error::Error;
 
 use super::ident::Ident;
 use super::message::reflog_message;
-use super::route::{CommitPlan, HeadState, TagPlan};
-use super::staging::Staging;
+use super::plan::{CommitPlan, HeadState, TagPlan};
 
 fn failed(message: impl Into<String>) -> Error {
     Error::operation(message)
@@ -100,12 +99,6 @@ pub(super) fn commit_at(
             lock.display()
         )));
     }
-    for step in &plan.staging {
-        match step {
-            Staging::Add(path) => index.add_path(path).map_err(git_error)?,
-            Staging::Remove(path) => index.remove_path(path).map_err(git_error)?,
-        }
-    }
     let tree_id = index.write_tree().map_err(git_error)?;
     let tree = repo.find_tree(tree_id).map_err(git_error)?;
 
@@ -137,9 +130,6 @@ pub(super) fn commit_at(
     };
     let log = reflog_message(kind, &plan.message);
     move_reference(repo, reference, tip, oid, &committer, &log)?;
-    if !plan.staging.is_empty() {
-        index.write().map_err(git_error)?;
-    }
     Ok(oid)
 }
 

@@ -9,22 +9,21 @@ fn file(dir: &tempfile::TempDir, name: &str) -> PathBuf {
 fn view(reads: &[&PathBuf], may_read: &[&PathBuf], covered: &[&PathBuf]) -> SystemView {
     let own = |files: &[&PathBuf]| files.iter().map(|file| (*file).clone()).collect();
     SystemView {
-        git: Some(GitFiles {
+        git: Found::One(GitFiles {
             reads: own(reads),
             may_read: own(may_read),
         }),
-        git_missing: "",
         covered: own(covered),
         always: Vec::new(),
     }
 }
 
-fn is_file_reason(result: &Result<(), CliReason>, why: &str, path: &Path) -> bool {
-    matches!(result, Err(CliReason::SystemFile { why: found, path: file }) if *found == why && file == path)
+fn is_file_reason(result: &Result<(), Why>, why: &str, path: &Path) -> bool {
+    matches!(result, Err(Why::SystemFile { why: found, path: file }) if *found == why && file == path)
 }
 
 #[test]
-fn a_file_the_git_may_read_that_native_does_not_picks_the_cli() {
+fn a_file_the_git_may_read_that_native_does_not_is_for_git() {
     let dir = tempfile::TempDir::new().unwrap();
     let read = file(&dir, "read");
     let other = file(&dir, "other");
@@ -48,7 +47,7 @@ fn a_file_the_git_may_read_that_native_does_not_picks_the_cli() {
 }
 
 #[test]
-fn a_file_native_reads_that_the_git_does_not_read_picks_the_cli() {
+fn a_file_native_reads_that_the_git_does_not_read_is_for_git() {
     let dir = tempfile::TempDir::new().unwrap();
     let read = file(&dir, "read");
     let stranger = file(&dir, "stranger");
@@ -67,6 +66,40 @@ fn a_file_native_reads_that_the_git_does_not_read_picks_the_cli() {
 }
 
 #[test]
+fn a_file_of_one_side_that_says_nothing_of_commits_is_no_matter() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let env = GitEnvironment::none();
+    let path = dir.path().join("gitconfig");
+    let verdict = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let git = check(&env, &view(&[], &[&path], &[]));
+        let libgit2 = check(&env, &view(&[], &[], &[&path]));
+        assert_eq!(git.is_ok(), libgit2.is_ok(), "{text}");
+        git.is_ok()
+    };
+    // What Homebrew, Apple and Git for Windows bring.
+    assert!(verdict(
+        "[credential]\n\thelper = osxkeychain\n[init]\n\tdefaultBranch = main\n"
+    ));
+    assert!(verdict(
+        "[core]\n\tautocrlf = true\n\tsymlinks = false\n[filter \"lfs\"]\n\tclean = x\n"
+    ));
+    for text in [
+        "[core]\n\thooksPath = /h\n",
+        "[commit]\n\tgpgSign = true\n",
+        "[tag]\n\tgpgSign = true\n",
+        "[user]\n\tname = N\n",
+        "[include]\n\tpath = other\n",
+        "[hook \"a\"]\n\tcommand = x\n",
+        "[credential]\n\thelper = x\n[gpg]\n\tprogram = x\n",
+        "[unheard]\n\tof = it\n",
+        "not a configuration",
+    ] {
+        assert!(!verdict(text), "{text}");
+    }
+}
+
+#[test]
 fn files_both_sides_read_leave_the_route_native() {
     let dir = tempfile::TempDir::new().unwrap();
     // A Homebrew-like prefix whose file libgit2 is also given.
@@ -78,8 +111,7 @@ fn files_both_sides_read_leave_the_route_native() {
     assert!(git.reads.contains(&shared));
     let env = GitEnvironment::none();
     let both = SystemView {
-        git: Some(git),
-        git_missing: "",
+        git: Found::One(git),
         covered: vec![shared.clone()],
         always: Vec::new(),
     };
@@ -87,14 +119,20 @@ fn files_both_sides_read_leave_the_route_native() {
 }
 
 #[test]
-fn no_git_or_no_prefix_picks_the_cli() {
+fn without_a_git_what_libgit2_reads_is_the_configuration() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let read = file(&dir, "read");
     let env = GitEnvironment::none();
-    let none = SystemView {
-        git: None,
-        git_missing: NO_GIT,
-        ..SystemView::default()
+    let of = |git| SystemView {
+        git,
+        covered: vec![read.clone()],
+        always: Vec::new(),
     };
-    assert_eq!(check(&env, &none), Err(CliReason::SystemConfig(NO_GIT)));
+    assert_eq!(check(&env, &of(Found::Nothing)), Ok(()));
+    assert_eq!(
+        check(&env, &of(Found::Unclear(UNCLEAR))),
+        Err(Why::SystemConfig(UNCLEAR))
+    );
     assert_eq!(derive(Path::new("/git"), None, Host::Unix, None), None);
     assert_eq!(derive(Path::new("git"), None, Host::Windows, None), None);
 }
@@ -132,8 +170,8 @@ fn the_named_system_file_and_odd_nosystem_values_are_honoured() {
     assert_eq!(check(&named, &view(&[], &[&other], &[])), Ok(()));
     let odd = GitEnvironment::from_vars([("GIT_CONFIG_NOSYSTEM", "perhaps")]);
     assert!(matches!(
-        check(&odd, &SystemView::default()),
-        Err(CliReason::SystemConfig(_))
+        check(&odd, &view(&[], &[], &[])),
+        Err(Why::SystemConfig(_))
     ));
     let off = GitEnvironment::from_vars([("GIT_CONFIG_NOSYSTEM", "0")]);
     assert!(is_file_reason(
@@ -257,28 +295,28 @@ fn the_first_git_on_path_is_the_one_found() {
     let host = Host::current();
     assert_eq!(
         find_git(Some(&join(&[&empty, &first_bin, &second_bin])), host),
-        Some(first.clone())
+        Found::One(first.clone())
     );
     assert_eq!(
         find_git(Some(&join(&[&second_bin, &first_bin])), host),
-        Some(second)
+        Found::One(second)
     );
-    assert_eq!(find_git(Some(&join(&[&empty])), host), None);
-    assert_eq!(find_git(None, host), None);
+    assert_eq!(find_git(Some(&join(&[&empty])), host), Found::Nothing);
+    assert_eq!(find_git(None, Host::Windows), Found::Nothing);
     // A directory that depends on the working directory, before any git, leaves it open;
     // after the git it does not matter.
     assert_eq!(
         find_git(Some(&join(&[Path::new("relative"), &first_bin])), host),
-        None
+        Found::Unclear(UNCLEAR)
     );
     assert_eq!(
         find_git(Some(&join(&[&first_bin, Path::new("relative")])), host),
-        Some(first)
+        Found::One(first)
     );
     cfg_if::cfg_if! {
         if #[cfg(unix)] {
             let (blocked_bin, _) = make("blocked", false);
-            assert_eq!(find_git(Some(&join(&[&blocked_bin])), host), None, "not executable");
+            assert_eq!(find_git(Some(&join(&[&blocked_bin])), host), Found::Nothing, "not executable");
         }
     }
 }
@@ -286,7 +324,7 @@ fn the_first_git_on_path_is_the_one_found() {
 cfg_if::cfg_if! {
     if #[cfg(unix)] {
         #[test]
-        fn an_unreadable_file_picks_the_cli() {
+        fn an_unreadable_file_is_for_git() {
             use std::os::unix::fs::PermissionsExt;
             let dir = tempfile::TempDir::new().unwrap();
             let path = file(&dir, "locked");

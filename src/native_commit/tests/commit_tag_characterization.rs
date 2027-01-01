@@ -1,7 +1,5 @@
-//! Physical-backend characterization for the commit and tag subprocess boundary.
-//!
-//! These tests deliberately exercise the existing porcelain calls.  They are
-//! evidence for a later native replacement; they do not select one.
+//! What a commit and a tag do, with this crate (and Git where it says so) and
+//! with Git alone.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,12 +8,11 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use super::compat::*;
-use crate::native_commit::RoutePolicy;
 
-fn repository(label: &str, route: RoutePolicy) -> (TempDir, PathBuf, Git2Backend) {
+fn repository(label: &str, only_git: bool) -> (TempDir, PathBuf, Git2Backend) {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join(label);
-    let backend = Git2Backend::new().with_route_policy(route);
+    let backend = Git2Backend::new().with_only_git(only_git);
     backend.create_repo(&path).unwrap();
     let repo = git2::Repository::open(&path).unwrap();
     let mut config = repo.config().unwrap();
@@ -42,27 +39,28 @@ fn route_test_path(module: &str, leaf: &str) -> String {
     format!("{below_crate}::{leaf}")
 }
 
-/// Run a test body once with the route rule (`auto`) and once with the Git CLI
-/// forced (`cli_only`), each in the clean child process.
+/// Run a test body once with the route rule and once with Git for
+/// everything, each in the clean child process.
 macro_rules! on_both_routes {
     ($body:ident) => {
         mod $body {
             use super::*;
 
             #[test]
-            fn auto() {
-                if run_in_clean_child(&route_test_path(module_path!(), "auto")) {
+            fn without_git_if_it_can_be() {
+                if run_in_clean_child(&route_test_path(module_path!(), "without_git_if_it_can_be"))
+                {
                     return;
                 }
-                super::$body(RoutePolicy::AUTO);
+                super::$body(false);
             }
 
             #[test]
-            fn cli_only() {
-                if run_in_clean_child(&route_test_path(module_path!(), "cli_only")) {
+            fn with_git() {
+                if run_in_clean_child(&route_test_path(module_path!(), "with_git")) {
                     return;
                 }
-                super::$body(RoutePolicy::CLI_ONLY);
+                super::$body(true);
             }
         }
     };
@@ -71,7 +69,7 @@ macro_rules! on_both_routes {
 fn seed(path: &Path, backend: &Git2Backend) -> String {
     fs::write(path.join("tracked.txt"), "base\n").unwrap();
     backend.stage_paths(path, &["tracked.txt"]).unwrap();
-    backend.commit(path, "base", false).unwrap().commit
+    backend.commit(path, "base").unwrap().commit
 }
 
 fn commit_message(path: &Path, oid: &str) -> String {
@@ -132,35 +130,26 @@ mod unix {
         path
     }
 
-    fn commit_uses_index_by_default_and_all_only_collects_tracked_work_body(route: RoutePolicy) {
-        let (_temp, path, backend) = repository("commit-index-all", route);
+    fn commit_uses_the_index_body(only_git: bool) {
+        let (_temp, path, backend) = repository("commit-index", only_git);
         let base = seed(&path, &backend);
 
         fs::write(path.join("tracked.txt"), "staged\n").unwrap();
         backend.stage_paths(&path, &["tracked.txt"]).unwrap();
         fs::write(path.join("tracked.txt"), "unstaged\n").unwrap();
-        let indexed = backend.commit(&path, "indexed", false).unwrap().commit;
+        let indexed = backend.commit(&path, "indexed").unwrap().commit;
         assert_ne!(indexed, base);
         assert_eq!(
             tree_file(&path, &indexed, "tracked.txt").unwrap(),
             b"staged\n"
         );
         assert_eq!(fs::read(path.join("tracked.txt")).unwrap(), b"unstaged\n");
-
-        fs::write(path.join("tracked.txt"), "all\n").unwrap();
-        fs::write(path.join("untracked.txt"), "loose\n").unwrap();
-        let all = backend.commit(&path, "all", true).unwrap().commit;
-        assert_eq!(tree_file(&path, &all, "tracked.txt").unwrap(), b"all\n");
-        assert_eq!(tree_file(&path, &all, "untracked.txt"), None);
-        assert_eq!(backend.status(&path).unwrap().untracked, 1);
     }
 
-    on_both_routes!(commit_uses_index_by_default_and_all_only_collects_tracked_work_body);
+    on_both_routes!(commit_uses_the_index_body);
 
-    fn commit_message_hook_can_rewrite_message_and_rejection_preserves_head_body(
-        route: RoutePolicy,
-    ) {
-        let (_temp, path, backend) = repository("commit-hooks", route);
+    fn commit_message_hook_can_rewrite_message_and_rejection_preserves_head_body(only_git: bool) {
+        let (_temp, path, backend) = repository("commit-hooks", only_git);
         let first = seed(&path, &backend);
         let log = path.join(".git").join("message-hook.log");
         let _ = hook(
@@ -173,17 +162,14 @@ mod unix {
         );
         fs::write(path.join("tracked.txt"), "prepared\n").unwrap();
         backend.stage_paths(&path, &["tracked.txt"]).unwrap();
-        let rewritten = backend
-            .commit(&path, "caller message", false)
-            .unwrap()
-            .commit;
+        let rewritten = backend.commit(&path, "caller message").unwrap().commit;
         assert_eq!(commit_message(&path, &rewritten), "rewritten\n\nbody\n");
         assert_eq!(fs::read_to_string(&log).unwrap().trim(), "ran");
 
         let _ = hook(&path, "pre-commit", "echo rejected >&2\nexit 1");
         fs::write(path.join("tracked.txt"), "rejected\n").unwrap();
         backend.stage_paths(&path, &["tracked.txt"]).unwrap();
-        let rejected = backend.commit(&path, "must fail", false);
+        let rejected = backend.commit(&path, "must fail");
         assert!(rejected.is_err());
         assert_eq!(
             backend.head(&path).unwrap().commit.as_deref(),
@@ -198,22 +184,22 @@ mod unix {
 
     on_both_routes!(commit_message_hook_can_rewrite_message_and_rejection_preserves_head_body);
 
-    fn post_commit_failure_is_reported_by_git_without_rolling_back_commit_body(route: RoutePolicy) {
-        let (_temp, path, backend) = repository("post-commit", route);
+    fn post_commit_failure_is_reported_by_git_without_rolling_back_commit_body(only_git: bool) {
+        let (_temp, path, backend) = repository("post-commit", only_git);
         let _ = seed(&path, &backend);
         let _ = hook(&path, "post-commit", "echo post-hook-ran >&2\nexit 1");
         fs::write(path.join("tracked.txt"), "post\n").unwrap();
         backend.stage_paths(&path, &["tracked.txt"]).unwrap();
         let before = backend.head(&path).unwrap().commit;
-        let result = backend.commit(&path, "post hook", false);
+        let result = backend.commit(&path, "post hook");
         assert!(result.is_ok(), "post-commit is advisory to git commit");
         assert_ne!(backend.head(&path).unwrap().commit, before);
     }
 
     on_both_routes!(post_commit_failure_is_reported_by_git_without_rolling_back_commit_body);
 
-    fn tag_forms_and_reference_transaction_hook_are_observable_body(route: RoutePolicy) {
-        let (_temp, path, backend) = repository("tag-forms", route);
+    fn tag_forms_and_reference_transaction_hook_are_observable_body(only_git: bool) {
+        let (_temp, path, backend) = repository("tag-forms", only_git);
         let head = seed(&path, &backend);
         let log = path.join(".git").join("reference-transaction.log");
         let _ = hook(
@@ -222,7 +208,7 @@ mod unix {
             &format!("cat >> {}", shell_path(&log)),
         );
 
-        let light = backend.tag_create(&path, "light", None, false).unwrap();
+        let light = backend.tag_create(&path, "light", None).unwrap();
         assert_eq!(light.commit, head);
         let repo = git2::Repository::open(&path).unwrap();
         assert_eq!(
@@ -235,7 +221,7 @@ mod unix {
         );
 
         let annotated = backend
-            .tag_create(&path, "annotated", Some("release"), false)
+            .tag_create(&path, "annotated", Some("release"))
             .unwrap();
         assert_eq!(annotated.commit, head);
         let tag_oid = repo
@@ -269,9 +255,9 @@ mod unix {
     on_both_routes!(tag_forms_and_reference_transaction_hook_are_observable_body);
 
     fn configured_tag_signing_does_not_bypass_no_message_and_fails_with_mock_openpgp_signer_body(
-        route: RoutePolicy,
+        only_git: bool,
     ) {
-        let (_temp, path, backend) = repository("tag-signing-config", route);
+        let (_temp, path, backend) = repository("tag-signing-config", only_git);
         seed(&path, &backend);
         let signer_log = path.join(".git").join("signer.log");
         let signer = hook(
@@ -285,7 +271,7 @@ mod unix {
             .set_str("gpg.program", signer.to_str().unwrap())
             .unwrap();
 
-        let no_message = backend.tag_create(&path, "config-no-message", None, false);
+        let no_message = backend.tag_create(&path, "config-no-message", None);
         assert!(
             no_message.is_err(),
             "tag.gpgSign turns a no-message tag into an annotated-tag request"
@@ -302,7 +288,7 @@ mod unix {
             "the editor requirement precedes signer invocation"
         );
 
-        let signed = backend.tag_create(&path, "config-annotated", Some("release"), false);
+        let signed = backend.tag_create(&path, "config-annotated", Some("release"));
         assert!(
             signed.is_err(),
             "configured signer failure must fail annotated tag creation"

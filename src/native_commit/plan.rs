@@ -1,55 +1,19 @@
-//! The route rule: native libgit2, or the Git CLI.
+//! What this crate does itself, and what only Git can do.
 //!
-//! Fail safe: native runs only when nothing it cannot reproduce exactly is in
-//! play. Every refusal names its reason so a test (and an operator) can see
-//! why the CLI was chosen. The checks read; none of them changes the
-//! repository.
+//! Fail safe: a plan is made only when nothing is in play that libgit2 would do
+//! otherwise than Git. Every refusal names its reason. The checks read; none of
+//! them changes the repository.
 
 use std::path::Path;
 
 use super::config_view::{ConfigView, Flag};
 use super::environment::GitEnvironment;
 use super::hooks::{self, COMMIT_HOOKS, TAG_HOOKS};
-use super::ident::{self, Ident, IdentRefusal, Role};
+use super::ident::{self, Ident, Role};
 use super::message::{self, Cleanup};
-use super::staging::{Staging, index_check, staging_plan};
+use super::reason::Why;
 use super::system_config;
 use crate::repository::Repository;
-
-/// Why the Git CLI is used.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum CliReason {
-    /// The backend was told to use the CLI only.
-    Forced,
-    /// An environment variable native does not honour.
-    Environment(String),
-    /// The repository did not open natively.
-    CannotOpen,
-    Bare,
-    ObjectFormat,
-    /// Configuration native cannot read or reproduce.
-    Config(&'static str),
-    /// A system configuration file native does not read, or cannot read.
-    SystemConfig(&'static str),
-    /// A system configuration file of the `git` the CLI route would run, or
-    /// one libgit2 reads, that the other side does not read.
-    SystemFile {
-        why: &'static str,
-        path: std::path::PathBuf,
-    },
-    /// A hook that would fire, by name.
-    Hook(String),
-    Signing(&'static str),
-    /// A merge, cherry-pick, revert, rebase or bisect state file.
-    InProgress(&'static str),
-    IndexState(&'static str),
-    Identity(IdentRefusal),
-    Message(&'static str),
-    /// `-a` with something native does not stage the way Git does.
-    AllCommit(&'static str),
-    TagName,
-    HeadShape,
-}
 
 /// What HEAD is, read once for a commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,28 +26,27 @@ pub(super) enum HeadState {
     Detached(git2::Oid),
 }
 
-/// Everything a native commit needs, decided before anything is written.
+/// Everything a commit needs, decided before anything is written.
 pub(super) struct CommitPlan {
     pub(super) message: String,
     pub(super) author: Ident,
     pub(super) committer: Ident,
     pub(super) head: HeadState,
-    pub(super) staging: Vec<Staging>,
 }
 
-/// Everything a native tag creation needs.
+/// Everything a tag creation needs.
 pub(super) struct TagPlan {
     pub(super) target: git2::Oid,
     pub(super) annotation: Option<(String, Ident)>,
 }
 
-/// Open the repository the way native uses it: no parent search, and the
+/// Opens the repository as it is used here: no parent search, and the
 /// configuration locations Git's own variables name. This is
 /// [`Repository::open_from_env`], the one environment-honouring open.
-pub(super) fn open(path: &Path) -> Result<git2::Repository, CliReason> {
+pub(super) fn open(path: &Path) -> Result<git2::Repository, Why> {
     Repository::open_from_env(path)
         .map(Repository::into_native)
-        .map_err(|_| CliReason::CannotOpen)
+        .map_err(|_| Why::CannotOpen)
 }
 
 fn exists(path: &Path) -> bool {
@@ -104,23 +67,23 @@ cfg_if::cfg_if! {
 }
 
 /// Checks every operation shares; returns the configuration view.
-fn common(env: &GitEnvironment, repo: &git2::Repository) -> Result<ConfigView, CliReason> {
+fn common(env: &GitEnvironment, repo: &git2::Repository) -> Result<ConfigView, Why> {
     if let Some(name) = env.unsupported() {
-        return Err(CliReason::Environment(name.to_owned()));
+        return Err(Why::Environment(name.to_owned()));
     }
     if env.contains("GIT_CONFIG_GLOBAL") && git2::Config::find_xdg().is_ok() {
-        return Err(CliReason::Environment(
+        return Err(Why::Environment(
             "GIT_CONFIG_GLOBAL beside an XDG configuration".to_owned(),
         ));
     }
     system_config::check(env, &system_config::SystemView::read(env))?;
     if repo.is_bare() || repo.workdir().is_none() {
-        return Err(CliReason::Bare);
+        return Err(Why::Bare);
     }
     if repo.object_format() != git2::ObjectFormat::Sha1 {
-        return Err(CliReason::ObjectFormat);
+        return Err(Why::ObjectFormat);
     }
-    let config = ConfigView::new(repo).map_err(|_| CliReason::Config("unreadable"))?;
+    let config = ConfigView::new(repo).map_err(|_| Why::Config("unreadable"))?;
     for (key, what) in [
         ("extensions.worktreeConfig", "per-worktree configuration"),
         ("core.splitIndex", "split index"),
@@ -128,37 +91,33 @@ fn common(env: &GitEnvironment, repo: &git2::Repository) -> Result<ConfigView, C
         ("core.sparseCheckout", "sparse checkout"),
     ] {
         if config.flag(key).may_be_true() {
-            return Err(CliReason::Config(what));
+            return Err(Why::Config(what));
         }
     }
     if config.is_set("core.sharedRepository") {
-        return Err(CliReason::Config("core.sharedRepository"));
+        return Err(Why::Config("core.sharedRepository"));
     }
     // libgit2 honours `core.fsyncObjectFiles` only; with `core.fsync` or
     // `core.fsyncMethod` set, a ref could outlive an unsynced object.
     if config.is_set("core.fsync") || config.is_set("core.fsyncMethod") {
-        return Err(CliReason::Config("core.fsync or core.fsyncMethod"));
+        return Err(Why::Config("core.fsync or core.fsyncMethod"));
     }
     if matches!(
         config.flag("core.logAllRefUpdates"),
         Flag::False | Flag::Unknown
     ) {
-        return Err(CliReason::Config(
-            "core.logAllRefUpdates other than default",
-        ));
+        return Err(Why::Config("core.logAllRefUpdates other than default"));
     }
     let conditions = config
         .names_matching("^includeif\\.")
-        .map_err(|_| CliReason::Config("includeIf unreadable"))?;
+        .map_err(|_| Why::Config("includeIf unreadable"))?;
     if !conditions.is_empty() && !INCLUDE_IF_NATIVE {
-        return Err(CliReason::Config("includeIf on this platform"));
+        return Err(Why::Config("includeIf on Windows"));
     }
     for name in conditions {
         let condition = name.trim_start_matches("includeif.");
         if !(condition.starts_with("gitdir:") || condition.starts_with("gitdir/i:")) {
-            return Err(CliReason::Config(
-                "includeIf condition native does not read",
-            ));
+            return Err(Why::Config("an unusual condition of includeIf"));
         }
     }
     include_paths(&config)?;
@@ -169,10 +128,10 @@ fn common(env: &GitEnvironment, repo: &git2::Repository) -> Result<ConfigView, C
 /// including file) or begins with `~/`, and silently ignores the other forms
 /// Git reads (`~user/`, `%(prefix)/`). A file it ignores can set hooks or
 /// signing, so such a path is Git's to read.
-fn include_paths(config: &ConfigView) -> Result<(), CliReason> {
+fn include_paths(config: &ConfigView) -> Result<(), Why> {
     let paths = config
         .values_matching("^include(if\\..*)?\\.path$")
-        .map_err(|_| CliReason::Config("include.path unreadable"))?;
+        .map_err(|_| Why::Config("include.path unreadable"))?;
     for (_, value) in paths {
         let expanded = match value.as_deref() {
             None | Some("") => false,
@@ -181,31 +140,25 @@ fn include_paths(config: &ConfigView) -> Result<(), CliReason> {
             }
         };
         if !expanded {
-            return Err(CliReason::Config(
-                "include.path form native does not expand",
-            ));
+            return Err(Why::Config("an unusual form of include.path"));
         }
     }
     Ok(())
 }
 
-fn hook_check(
-    repo: &git2::Repository,
-    config: &ConfigView,
-    names: &[&str],
-) -> Result<(), CliReason> {
+fn hook_check(repo: &git2::Repository, config: &ConfigView, names: &[&str]) -> Result<(), Why> {
     // Git 2.54 and later run hooks declared as `hook.<name>.event` and
-    // `hook.<name>.command`; native knows none of them, so any such key is Git's.
+    // `hook.<name>.command`; none of them is known here, so any such key is Git's.
     let declared = config
         .names_matching("^hook\\.")
-        .map_err(|_| CliReason::Config("hook configuration unreadable"))?;
+        .map_err(|_| Why::Config("hook configuration unreadable"))?;
     if let Some(name) = declared.into_iter().next() {
-        return Err(CliReason::Hook(name));
+        return Err(Why::Hook(name));
     }
-    let worktree = repo.workdir().ok_or(CliReason::Bare)?;
+    let worktree = repo.workdir().ok_or(Why::Bare)?;
     let configured = config
         .text("core.hooksPath")
-        .map_err(|_| CliReason::Config("core.hooksPath unreadable"))?;
+        .map_err(|_| Why::Config("core.hooksPath unreadable"))?;
     let directories = hooks::hook_directories(
         configured.as_deref(),
         config.path("core.hooksPath"),
@@ -213,43 +166,41 @@ fn hook_check(
         repo.path(),
         repo.commondir(),
     )
-    .map_err(|_| CliReason::Config("core.hooksPath form"))?;
+    .map_err(|_| Why::Config("core.hooksPath form"))?;
     match hooks::firing_hook(&directories, names) {
-        Some(name) => Err(CliReason::Hook(name)),
+        Some(name) => Err(Why::Hook(name)),
         None => Ok(()),
     }
 }
 
-fn head_state(repo: &git2::Repository) -> Result<HeadState, CliReason> {
-    let head = repo
-        .find_reference("HEAD")
-        .map_err(|_| CliReason::HeadShape)?;
-    if let Some(target) = head.symbolic_target().map_err(|_| CliReason::HeadShape)? {
+fn head_state(repo: &git2::Repository) -> Result<HeadState, Why> {
+    let head = repo.find_reference("HEAD").map_err(|_| Why::HeadShape)?;
+    if let Some(target) = head.symbolic_target().map_err(|_| Why::HeadShape)? {
         if !target.starts_with("refs/heads/") {
-            return Err(CliReason::HeadShape);
+            return Err(Why::HeadShape);
         }
         let tip = match repo.find_reference(target) {
             Ok(reference) => {
-                let oid = reference.target().ok_or(CliReason::HeadShape)?;
-                repo.find_commit(oid).map_err(|_| CliReason::HeadShape)?;
+                let oid = reference.target().ok_or(Why::HeadShape)?;
+                repo.find_commit(oid).map_err(|_| Why::HeadShape)?;
                 Some(oid)
             }
             Err(error) if error.code() == git2::ErrorCode::NotFound => None,
-            Err(_) => return Err(CliReason::HeadShape),
+            Err(_) => return Err(Why::HeadShape),
         };
         return Ok(HeadState::Branch {
             reference: target.to_owned(),
             tip,
         });
     }
-    let oid = head.target().ok_or(CliReason::HeadShape)?;
-    repo.find_commit(oid).map_err(|_| CliReason::HeadShape)?;
+    let oid = head.target().ok_or(Why::HeadShape)?;
+    repo.find_commit(oid).map_err(|_| Why::HeadShape)?;
     Ok(HeadState::Detached(oid))
 }
 
-fn in_progress(repo: &git2::Repository) -> Result<(), CliReason> {
+fn in_progress(repo: &git2::Repository) -> Result<(), Why> {
     if repo.state() != git2::RepositoryState::Clean {
-        return Err(CliReason::InProgress("repository state"));
+        return Err(Why::InProgress("repository state"));
     }
     let git_dir = repo.path();
     for name in [
@@ -264,13 +215,13 @@ fn in_progress(repo: &git2::Repository) -> Result<(), CliReason> {
         "SQUASH_MSG",
     ] {
         if exists(&git_dir.join(name)) {
-            return Err(CliReason::InProgress(name));
+            return Err(Why::InProgress(name));
         }
     }
     if exists(&git_dir.join("info").join("sparse-checkout"))
         || exists(&repo.commondir().join("info").join("sparse-checkout"))
     {
-        return Err(CliReason::Config("info/sparse-checkout"));
+        return Err(Why::Config("info/sparse-checkout"));
     }
     for directory in [git_dir, repo.commondir()] {
         if let Ok(entries) = std::fs::read_dir(directory) {
@@ -280,7 +231,7 @@ fn in_progress(repo: &git2::Repository) -> Result<(), CliReason> {
                     .to_string_lossy()
                     .starts_with("sharedindex.")
                 {
-                    return Err(CliReason::Config("split index files"));
+                    return Err(Why::Config("split index files"));
                 }
             }
         }
@@ -288,82 +239,80 @@ fn in_progress(repo: &git2::Repository) -> Result<(), CliReason> {
     Ok(())
 }
 
-fn identity(env: &GitEnvironment, config: &ConfigView, role: Role) -> Result<Ident, CliReason> {
-    ident::resolve(env, config, role).map_err(CliReason::Identity)
-}
+const ENTRY_INTENT_TO_ADD: u16 = 1 << 13;
 
-fn comment_style_check(config: &ConfigView) -> Result<(), CliReason> {
-    if config.is_set("core.commentChar") || config.is_set("core.commentString") {
-        return Err(CliReason::Message("custom comment character"));
+fn index_check(repo: &git2::Repository) -> Result<(), Why> {
+    let index = repo.index().map_err(|_| Why::IndexState("unreadable"))?;
+    if index.has_conflicts() {
+        return Err(Why::IndexState("unmerged entries"));
+    }
+    let mut entries = index.iter();
+    if entries.any(|entry| entry.flags_extended & ENTRY_INTENT_TO_ADD != 0) {
+        return Err(Why::IndexState("intent-to-add entry"));
     }
     Ok(())
 }
 
-/// Decide a commit. `Ok` carries everything the native run needs.
-///
-/// `commit -a` is always Git's (operator decision 2026-10-13, step 5.6
-/// remediation): `native_all` is false on every production path. The native
-/// `-a` staging below is kept for later and exercised by the tests, which set
-/// it, but nothing routes to it.
+fn identity(env: &GitEnvironment, config: &ConfigView, role: Role) -> Result<Ident, Why> {
+    ident::resolve(env, config, role).map_err(Why::Identity)
+}
+
+fn comment_style_check(config: &ConfigView) -> Result<(), Why> {
+    if config.is_set("core.commentChar") || config.is_set("core.commentString") {
+        return Err(Why::Message("custom comment character"));
+    }
+    Ok(())
+}
+
+/// Decide a commit of the index. `Ok` carries everything the run needs.
 pub(super) fn plan_commit(
     env: &GitEnvironment,
     repo: &git2::Repository,
     raw_message: &str,
-    all: bool,
-    native_all: bool,
-) -> Result<CommitPlan, CliReason> {
-    if all && !native_all {
-        return Err(CliReason::AllCommit("Git always runs it"));
-    }
+) -> Result<CommitPlan, Why> {
     let config = common(env, repo)?;
     if config.flag("commit.gpgSign").may_be_true() {
-        return Err(CliReason::Signing("commit.gpgSign"));
+        return Err(Why::Signing("commit.gpgSign"));
     }
     hook_check(repo, &config, COMMIT_HOOKS)?;
     in_progress(repo)?;
-    index_check(repo, all)?;
+    index_check(repo)?;
     if exists(&repo.path().join("index.lock")) {
-        // Git refuses with the lock error; native refuses the same way.
-        return Err(CliReason::IndexState("index.lock"));
+        // Git refuses with the lock error; so let it say that.
+        return Err(Why::IndexState("index.lock"));
     }
     if raw_message.contains('\0') {
-        return Err(CliReason::Message("NUL byte"));
+        return Err(Why::Message("NUL byte"));
     }
     if let Some(encoding) = config
         .text("i18n.commitEncoding")
-        .map_err(|_| CliReason::Config("i18n.commitEncoding"))?
+        .map_err(|_| Why::Config("i18n.commitEncoding"))?
         && !matches!(encoding.to_ascii_lowercase().as_str(), "utf-8" | "utf8")
     {
-        return Err(CliReason::Config("i18n.commitEncoding"));
+        return Err(Why::Config("i18n.commitEncoding"));
     }
     let cleanup = Cleanup::from_commit_config(
         config
             .text("commit.cleanup")
-            .map_err(|_| CliReason::Config("commit.cleanup"))?
+            .map_err(|_| Why::Config("commit.cleanup"))?
             .as_deref(),
     )
-    .ok_or(CliReason::Config("commit.cleanup value"))?;
+    .ok_or(Why::Config("commit.cleanup value"))?;
     if cleanup.uses_comment_character() {
         comment_style_check(&config)?;
     }
     let message = message::clean_commit_message(raw_message, cleanup);
     if message.trim().is_empty() {
-        return Err(CliReason::Message("empty after cleanup"));
+        return Err(Why::Message("empty after cleanup"));
     }
     let author = identity(env, &config, Role::Author)?;
     let committer = identity(env, &config, Role::Committer)?;
     let head = head_state(repo)?;
-    let staging = if all {
-        staging_plan(repo, &config)?
-    } else {
-        Vec::new()
-    };
     Ok(CommitPlan {
         message,
         author,
         committer,
         head,
-        staging,
     })
 }
 
@@ -390,37 +339,33 @@ pub(super) fn plan_tag_create(
     repo: &git2::Repository,
     name: &str,
     raw_message: Option<&str>,
-    signed: bool,
-) -> Result<TagPlan, CliReason> {
+) -> Result<TagPlan, Why> {
     if !plain_tag_name(name) {
-        return Err(CliReason::TagName);
-    }
-    if signed {
-        return Err(CliReason::Signing("signing requested"));
+        return Err(Why::TagName);
     }
     let config = common(env, repo)?;
     if config.flag("tag.gpgSign").may_be_true() {
-        return Err(CliReason::Signing("tag.gpgSign"));
+        return Err(Why::Signing("tag.gpgSign"));
     }
     if raw_message.is_some() && config.flag("tag.forceSignAnnotated").may_be_true() {
-        return Err(CliReason::Signing("tag.forceSignAnnotated"));
+        return Err(Why::Signing("tag.forceSignAnnotated"));
     }
     hook_check(repo, &config, TAG_HOOKS)?;
     let head = head_state(repo)?;
     let target = match head {
         HeadState::Branch { tip: Some(oid), .. } | HeadState::Detached(oid) => oid,
-        HeadState::Branch { tip: None, .. } => return Err(CliReason::HeadShape),
+        HeadState::Branch { tip: None, .. } => return Err(Why::HeadShape),
     };
     let annotation = match raw_message {
         None => None,
         Some(raw) => {
             if raw.contains('\0') {
-                return Err(CliReason::Message("NUL byte"));
+                return Err(Why::Message("NUL byte"));
             }
             comment_style_check(&config)?;
             let text = message::clean_tag_message(raw);
             if text.trim().is_empty() {
-                return Err(CliReason::Message("empty after cleanup"));
+                return Err(Why::Message("empty after cleanup"));
             }
             Some((text, identity(env, &config, Role::Committer)?))
         }
@@ -433,9 +378,9 @@ pub(super) fn plan_tag_delete(
     env: &GitEnvironment,
     repo: &git2::Repository,
     name: &str,
-) -> Result<(), CliReason> {
+) -> Result<(), Why> {
     if !plain_tag_name(name) {
-        return Err(CliReason::TagName);
+        return Err(Why::TagName);
     }
     let config = common(env, repo)?;
     hook_check(repo, &config, TAG_HOOKS)

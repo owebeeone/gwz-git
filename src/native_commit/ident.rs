@@ -1,8 +1,8 @@
 //! Author, committer and tagger identity, and Git's date forms.
 //!
 //! Resolved the way Git does: the `GIT_*` variables first, then the
-//! `author.*` / `committer.*` keys, then `user.*`. Anything native cannot
-//! reproduce exactly is refused with a reason and the Git CLI decides.
+//! `author.*` / `committer.*` keys, then `user.*`. Anything that cannot
+//! be done exactly the same is refused with a reason.
 
 use std::ffi::OsStr;
 
@@ -43,15 +43,15 @@ pub(super) struct Ident {
     pub(super) offset_minutes: i32,
 }
 
-/// Why native does not resolve an identity.
+/// Why an identity is not resolved here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum IdentRefusal {
     /// Name or email is not given by an explicit source, so Git would guess
     /// from the account and host, or fail.
     NotExplicit(&'static str),
-    /// A value Git cleans or rejects in ways native does not copy.
+    /// A value Git cleans or rejects in ways of its own.
     Unusual(&'static str),
-    /// A date form native does not parse.
+    /// A date form that is not parsed here.
     Date,
 }
 
@@ -199,7 +199,7 @@ fn parse_offset(text: &str) -> Option<i32> {
     Some(sign * (hours * 60 + minutes) as i32)
 }
 
-/// The two date forms native reproduces: Git's raw `[@]<seconds> <+-hhmm>`
+/// The two date forms that are read here: Git's raw `[@]<seconds> <+-hhmm>`
 /// and ISO 8601 `<date>T<time> <offset>`. Every other form is Git's to read.
 pub(super) fn parse_date(raw: &OsStr) -> Option<(i64, i32)> {
     let text = raw.to_str()?;

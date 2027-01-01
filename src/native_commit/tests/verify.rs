@@ -71,7 +71,7 @@ fn a_missing_tag_is_missing_and_a_present_one_resolves_to_its_commit() {
     hermetic!();
     let lab = lab();
     lab.backend
-        .tag_create(&lab.path, "v1", Some("note"), false)
+        .tag_create(&lab.path, "v1", Some("note"))
         .unwrap();
     let outcome = verify::tag_created(&lab.path, "v1").unwrap();
     assert_eq!(

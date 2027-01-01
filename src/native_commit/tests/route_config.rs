@@ -1,7 +1,6 @@
 //! The route rule's inputs beyond hooks files and signing: the system file of
 //! the `git` on `PATH`, hooks defined in configuration, `include.path` forms,
-//! `core.fsync`, `commit.cleanup`, `commit -a` and the variables that are not
-//! harmless (step 5.6 remediation, lane A).
+//! `core.fsync`, `commit.cleanup` and the variables that are not harmless.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -9,9 +8,8 @@ use std::path::{Path, PathBuf};
 
 use super::compat::*;
 use super::support::*;
-use crate::native_commit::Route;
-use crate::native_commit::route::CliReason;
-use crate::native_commit::{GitEnvironment, RoutePolicy};
+use crate::native_commit::GitEnvironment;
+use crate::native_commit::reason::Why;
 
 /// A seeded repository with the default backend (`lab` is shadowed by the rows' own).
 fn fresh() -> Lab {
@@ -41,11 +39,11 @@ fn reset_global() {
 }
 
 fn system_file_route(route: &Route, expected: &Path) -> bool {
-    matches!(route, Route::Cli(CliReason::SystemFile { path, .. }) if path == expected)
+    matches!(route, Route::Git(Why::SystemFile { path, .. }) if path == expected)
 }
 
 #[test]
-fn a_system_file_of_the_git_on_path_picks_the_cli() {
+fn a_system_file_of_the_git_on_path_is_for_git() {
     hermetic!();
     let lab = fresh();
     lab.stage_change();
@@ -57,12 +55,12 @@ fn a_system_file_of_the_git_on_path_picks_the_cli() {
     fs::create_dir_all(&etc).unwrap();
     fs::write(etc.join("gitconfig"), "[commit]\n\tgpgSign = true\n").unwrap();
     let backend = on_path(&lab, &bin);
-    let commit = backend.commit_route(&lab.path, "m", false);
+    let commit = backend.commit_route(&lab.path, "m");
     assert!(
         system_file_route(&commit, &etc.join("gitconfig")),
         "{commit:?}"
     );
-    let tag = backend.tag_create_route(&lab.path, "v1", Some("m"), false);
+    let tag = backend.tag_create_route(&lab.path, "v1", Some("m"));
     assert!(system_file_route(&tag, &etc.join("gitconfig")), "{tag:?}");
     let delete = backend.tag_delete_route(&lab.path, "v1");
     assert!(
@@ -85,7 +83,7 @@ cfg_if::cfg_if! {
             let share = prefix.join("share").join("git-core");
             fs::create_dir_all(&share).unwrap();
             fs::write(share.join("gitconfig"), "[core]\n\thooksPath = /corp/hooks\n").unwrap();
-            let commit = on_path(&lab, &bin).commit_route(&lab.path, "m", false);
+            let commit = on_path(&lab, &bin).commit_route(&lab.path, "m");
             assert!(system_file_route(&commit, &share.join("gitconfig")), "{commit:?}");
         }
     }
@@ -98,11 +96,11 @@ fn a_git_whose_system_files_are_absent_stays_native_unless_native_reads_one() {
     lab.stage_change();
     let dir = tempfile::TempDir::new().unwrap();
     let bin = fake_git(&real(dir.path()).join("opt").join("homebrew"));
-    let route = on_path(&lab, &bin).commit_route(&lab.path, "m", false);
+    let route = on_path(&lab, &bin).commit_route(&lab.path, "m");
     if git2::Config::find_system().is_ok() {
         // libgit2 reads a system file this git does not: the CLI decides.
         assert!(
-            matches!(route, Route::Cli(CliReason::SystemFile { .. })),
+            matches!(route, Route::Git(Why::SystemFile { .. })),
             "{route:?}"
         );
     } else {
@@ -111,7 +109,7 @@ fn a_git_whose_system_files_are_absent_stays_native_unless_native_reads_one() {
 }
 
 #[test]
-fn no_resolvable_git_on_path_picks_the_cli() {
+fn without_a_git_it_is_native_and_an_unclear_path_is_for_git() {
     hermetic!();
     let lab = fresh();
     lab.stage_change();
@@ -120,26 +118,17 @@ fn no_resolvable_git_on_path_picks_the_cli() {
     fs::create_dir_all(&empty).unwrap();
     let bin = fake_git(&real(dir.path()).join("prefix"));
     let relative = std::env::join_paths([Path::new("relative"), bin.as_path()]).unwrap();
-    for (what, backend) in [
-        (
-            "no PATH",
-            lab.backend.with_environment(GitEnvironment::none()),
-        ),
-        ("no git in PATH", on_path(&lab, &empty)),
-        ("a relative entry", on_path(&lab, Path::new(&relative))),
-    ] {
-        let unresolved = Route::Cli(CliReason::SystemConfig("no git on PATH"));
-        assert_eq!(
-            backend.commit_route(&lab.path, "m", false),
-            unresolved,
-            "{what}"
-        );
-        assert_eq!(
-            backend.tag_create_route(&lab.path, "v1", None, false),
-            unresolved,
-            "{what}: tag"
-        );
-    }
+    let route = |backend: Git2Backend| {
+        let commit = backend.commit_route(&lab.path, "m");
+        let tag = backend.tag_create_route(&lab.path, "v1", None);
+        assert_eq!(commit, tag);
+        commit
+    };
+    assert_eq!(route(on_path(&lab, &empty)), Route::Native);
+    assert!(matches!(
+        route(on_path(&lab, Path::new(&relative))),
+        Route::Git(Why::SystemConfig(_))
+    ));
 }
 
 #[test]
@@ -161,7 +150,7 @@ fn no_system_skips_the_files_of_the_git_on_path() {
         ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
     ]));
     // The snapshot names no %PROGRAMDATA% (the one file libgit2 reads whatever NOSYSTEM says).
-    assert_eq!(backend.commit_route(&lab.path, "m", false), Route::Native);
+    assert_eq!(backend.commit_route(&lab.path, "m"), Route::Native);
 }
 
 cfg_if::cfg_if! {
@@ -182,19 +171,19 @@ cfg_if::cfg_if! {
                 ("PROGRAMDATA", programdata.as_os_str()),
             ]);
             assert_eq!(
-                lab.backend.with_environment(environment(&programdata)).commit_route(&lab.path, "m", false),
+                lab.backend.with_environment(environment(&programdata)).commit_route(&lab.path, "m"),
                 Route::Native,
                 "no ProgramData file"
             );
             fs::write(git.join("config"), "[commit]\n\tgpgSign = true\n").unwrap();
-            let route = lab.backend.with_environment(environment(&programdata)).commit_route(&lab.path, "m", false);
+            let route = lab.backend.with_environment(environment(&programdata)).commit_route(&lab.path, "m");
             assert!(system_file_route(&route, &git.join("config")), "{route:?}");
         }
     }
 }
 
 #[test]
-fn config_defined_hooks_pick_the_cli_for_commit_and_tag() {
+fn config_defined_hooks_are_for_git_for_commit_and_tag() {
     hermetic!();
     for scope in ["--local", "--global"] {
         for (event, command) in [
@@ -206,7 +195,7 @@ fn config_defined_hooks_pick_the_cli_for_commit_and_tag() {
             reset_global();
             let lab = fresh();
             lab.stage_change();
-            assert_eq!(lab.commit_route(false), Route::Native);
+            assert_eq!(lab.commit_route(), Route::Native);
             git(&lab.path, &["config", scope, "hook.guard.event", event]);
             if command {
                 git(
@@ -214,19 +203,18 @@ fn config_defined_hooks_pick_the_cli_for_commit_and_tag() {
                     &["config", scope, "hook.guard.command", "exit 1"],
                 );
             }
-            let commit = lab.commit_route(false);
+            let commit = lab.commit_route();
             assert!(
-                matches!(commit, Route::Cli(CliReason::Hook(_))),
+                matches!(commit, Route::Git(Why::Hook(_))),
                 "{scope} {event}: {commit:?}"
             );
             for route in [
-                lab.backend.tag_create_route(&lab.path, "v1", None, false),
-                lab.backend
-                    .tag_create_route(&lab.path, "v2", Some("m"), false),
+                lab.backend.tag_create_route(&lab.path, "v1", None),
+                lab.backend.tag_create_route(&lab.path, "v2", Some("m")),
                 lab.backend.tag_delete_route(&lab.path, "v1"),
             ] {
                 assert!(
-                    matches!(route, Route::Cli(CliReason::Hook(_))),
+                    matches!(route, Route::Git(Why::Hook(_))),
                     "{scope} {event}: tag {route:?}"
                 );
             }
@@ -262,7 +250,7 @@ fn a_config_hook_rejects_the_commit_when_git_runs_config_hooks() {
     git(&lab.path, &["config", "hook.guard.command", "exit 1"]);
     let before = lab.head();
     lab.backend
-        .commit(&lab.path, "refused by a configuration hook", false)
+        .commit(&lab.path, "refused by a configuration hook")
         .unwrap_err();
     assert_eq!(
         lab.head(),
@@ -272,37 +260,7 @@ fn a_config_hook_rejects_the_commit_when_git_runs_config_hooks() {
 }
 
 #[test]
-fn commit_all_always_picks_the_cli() {
-    hermetic!();
-    let lab = fresh();
-    let all = |lab: &Lab| lab.commit_route(true);
-    let is_all = |route: Route| matches!(route, Route::Cli(CliReason::AllCommit(_)));
-    // A clean tree, a dirty one, and a staged one.
-    assert!(is_all(all(&lab)), "clean");
-    lab.dirty_change();
-    assert!(is_all(all(&lab)), "dirty");
-    lab.stage_change();
-    assert!(is_all(all(&lab)), "staged");
-    // An unborn branch.
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("unborn");
-    unborn(&path);
-    write(&path, "a.txt", "a\n");
-    git(&path, &["add", "a.txt"]);
-    assert!(is_all(lab.backend.commit_route(&path, "m", true)), "unborn");
-    // Without `-a` the same repository is native.
-    assert_eq!(lab.commit_route(false), Route::Native);
-    // The native `-a` code is kept for later; only an explicit policy reaches it.
-    assert_eq!(
-        lab.backend
-            .with_route_policy(RoutePolicy::NATIVE_ALL)
-            .commit_route(&lab.path, "m", true),
-        Route::Native
-    );
-}
-
-#[test]
-fn include_path_forms_libgit2_does_not_expand_pick_the_cli() {
+fn include_path_forms_libgit2_does_not_expand_are_for_git() {
     hermetic!();
     for scope in ["--local", "--global"] {
         for refused in [
@@ -316,13 +274,13 @@ fn include_path_forms_libgit2_does_not_expand_pick_the_cli() {
             // Git itself cannot expand these, so nothing below runs it again.
             git(&lab.path, &["config", scope, "include.path", refused]);
             assert!(
-                matches!(lab.commit_route(false), Route::Cli(CliReason::Config(_))),
+                matches!(lab.commit_route(), Route::Git(Why::Config(_))),
                 "{scope} include.path={refused:?}"
             );
             assert!(
                 matches!(
-                    lab.backend.tag_create_route(&lab.path, "v1", None, false),
-                    Route::Cli(CliReason::Config(_))
+                    lab.backend.tag_create_route(&lab.path, "v1", None),
+                    Route::Git(Why::Config(_))
                 ),
                 "{scope} include.path={refused:?}: tag"
             );
@@ -337,7 +295,7 @@ fn include_path_forms_libgit2_does_not_expand_pick_the_cli() {
             lab.stage_change();
             git(&lab.path, &["config", scope, "include.path", accepted]);
             assert_eq!(
-                lab.commit_route(false),
+                lab.commit_route(),
                 Route::Native,
                 "{scope} include.path={accepted:?}"
             );
@@ -351,7 +309,7 @@ fn include_path_forms_libgit2_does_not_expand_pick_the_cli() {
         &lab.path,
         &["config", "include.path", absolute.to_str().unwrap()],
     );
-    assert_eq!(lab.commit_route(false), Route::Native, "an absolute path");
+    assert_eq!(lab.commit_route(), Route::Native, "an absolute path");
     // The path of an includeIf is judged the same way.
     reset_global();
     let lab = fresh();
@@ -369,10 +327,7 @@ fn include_path_forms_libgit2_does_not_expand_pick_the_cli() {
             "~alice/by-directory.gitconfig",
         ],
     );
-    assert!(matches!(
-        lab.commit_route(false),
-        Route::Cli(CliReason::Config(_))
-    ));
+    assert!(matches!(lab.commit_route(), Route::Git(Why::Config(_))));
     reset_global();
 }
 
@@ -390,13 +345,13 @@ fn attribute_and_test_variables_are_not_harmless() {
             .backend
             .with_environment(GitEnvironment::from_vars([(name, "x")]));
         assert_eq!(
-            backend.commit_route(&lab.path, "m", false),
-            Route::Cli(CliReason::Environment(name.to_owned())),
+            backend.commit_route(&lab.path, "m"),
+            Route::Git(Why::Environment(name.to_owned())),
             "{name}"
         );
         assert_eq!(
-            backend.tag_create_route(&lab.path, "v1", None, false),
-            Route::Cli(CliReason::Environment(name.to_owned())),
+            backend.tag_create_route(&lab.path, "v1", None),
+            Route::Git(Why::Environment(name.to_owned())),
             "{name}: tag"
         );
     }
@@ -417,24 +372,24 @@ fn commit_cleanup_is_judged_in_git_s_case() {
         lab.stage_change();
         lab.config("commit.cleanup", value);
         assert!(
-            matches!(lab.commit_route(false), Route::Cli(CliReason::Config(_))),
+            matches!(lab.commit_route(), Route::Git(Why::Config(_))),
             "{value}"
         );
         // Git refuses the value; the CLI route reports Git's refusal.
         let before = lab.head();
-        lab.backend.commit(&lab.path, "m", false).expect_err(value);
+        lab.backend.commit(&lab.path, "m").expect_err(value);
         assert_eq!(lab.head(), before, "{value}");
     }
     for value in ["strip", "default", "whitespace", "verbatim", "scissors"] {
         let lab = fresh();
         lab.stage_change();
         lab.config("commit.cleanup", value);
-        assert_eq!(lab.commit_route(false), Route::Native, "{value}");
+        assert_eq!(lab.commit_route(), Route::Native, "{value}");
     }
 }
 
 #[test]
-fn core_fsync_settings_pick_the_cli() {
+fn core_fsync_settings_are_for_git() {
     hermetic!();
     for (key, value) in [
         ("core.fsync", "committed"),
@@ -448,20 +403,20 @@ fn core_fsync_settings_pick_the_cli() {
         lab.stage_change();
         lab.config(key, value);
         assert!(
-            matches!(lab.commit_route(false), Route::Cli(CliReason::Config(_))),
+            matches!(lab.commit_route(), Route::Git(Why::Config(_))),
             "{key}={value}"
         );
         assert!(
             matches!(
-                lab.backend.tag_create_route(&lab.path, "v1", None, false),
-                Route::Cli(CliReason::Config(_))
+                lab.backend.tag_create_route(&lab.path, "v1", None),
+                Route::Git(Why::Config(_))
             ),
             "{key}={value}: tag"
         );
         assert!(
             matches!(
                 lab.backend.tag_delete_route(&lab.path, "v1"),
-                Route::Cli(CliReason::Config(_))
+                Route::Git(Why::Config(_))
             ),
             "{key}={value}: delete"
         );

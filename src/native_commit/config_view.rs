@@ -3,7 +3,7 @@
 use super::ident::{ConfigStrings, IdentRefusal};
 
 /// What a boolean key holds. `Unknown` is a value Git would parse in a way
-/// native does not trust (or one that does not parse at all).
+/// this crate does not trust (or one that does not parse at all).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Flag {
     Unset,
@@ -13,7 +13,7 @@ pub(super) enum Flag {
 }
 
 impl Flag {
-    /// Set to true, or to something native cannot read as false.
+    /// Set to true, or to something that cannot be read as false.
     pub(super) fn may_be_true(self) -> bool {
         matches!(self, Self::True | Self::Unknown)
     }

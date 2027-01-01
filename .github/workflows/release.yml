@@ -1,0 +1,60 @@
+# Publishes gwz-git to crates.io when a GitHub release is published. The tag is the version with
+# a `v`. A version that is there already is skipped, so a rerun after a failure is safe.
+#
+# It signs in by crates.io's Trusted Publishing only: owner owebeeone, repository gwz-git,
+# workflow release.yml, no environment. gwz-git2 has to be on crates.io first.
+name: Release gwz-git
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  publish:
+    if: github.repository == 'owebeeone/gwz-git'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    concurrency:
+      group: gwz-git-crates-io
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - name: Check out git2-rs beside gwz-git
+        run: bash .github/checkout-git2-rs.sh
+      - name: Install Rust
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Compare the tag with the version, and ask whether it is published
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [ "$RELEASE_TAG" != "v$version" ]; then
+            echo "::error::the tag is $RELEASE_TAG and the version is $version"
+            exit 1
+          fi
+          code="$(curl -sS -o /dev/null -w '%{http_code}' -A 'gwz-git-release (https://github.com/owebeeone/gwz-git)' "https://crates.io/api/v1/crates/gwz-git/$version")"
+          case "$code" in
+            200) echo "needed=false" >> "$GITHUB_OUTPUT" ;;
+            404) echo "needed=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::crates.io answered $code"
+              exit 1
+              ;;
+          esac
+      - name: Sign in to crates.io
+        if: steps.version.outputs.needed == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish
+        if: steps.version.outputs.needed == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        run: cargo publish --locked

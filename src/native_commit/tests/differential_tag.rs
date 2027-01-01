@@ -1,4 +1,4 @@
-//! `tag_create` and `tag_delete`: native on one repository, the Git CLI on an
+//! `tag_create` and `tag_delete`: here on one repository, with Git on an
 //! identical twin.
 
 use super::compat::ErrorCode;

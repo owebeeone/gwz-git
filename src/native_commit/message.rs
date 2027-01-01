@@ -1,6 +1,6 @@
 //! Commit and tag message cleanup, as `git commit -m` and `git tag -m` do it.
 
-/// The `--cleanup` modes native reproduces.
+/// The `--cleanup` modes that are done here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Cleanup {
     /// Strip comment lines, then whitespace.

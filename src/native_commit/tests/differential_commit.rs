@@ -1,10 +1,9 @@
-//! `commit`: native on one repository, the Git CLI on an identical twin.
+//! `commit`: here on one repository, with Git on an identical twin.
 
 use std::fs;
 
-use super::compat::ErrorCode;
+use super::compat::{ErrorCode, Route};
 use super::support::*;
-use crate::native_commit::Route;
 
 fn stage_both(twin: &Twin, files: &[(&str, &str)]) {
     twin.both(|path| {
@@ -23,7 +22,7 @@ fn initial_commit_on_an_unborn_branch_matches_git() {
     hermetic!();
     let twin = twin(unborn);
     stage_both(&twin, &[("a.txt", "a\n"), ("dir/b.txt", "b\n")]);
-    let Outcome::Done(first) = twin.commit("first", false) else {
+    let Outcome::Done(first) = twin.commit("first") else {
         panic!("initial commit failed");
     };
     assert_eq!(
@@ -40,7 +39,7 @@ fn empty_index_on_an_unborn_branch_is_refused_like_git() {
     hermetic!();
     let twin = twin(unborn);
     assert_eq!(
-        twin.commit("nothing", false),
+        twin.commit("nothing"),
         Outcome::Failed(ErrorCode::GitCommandFailed)
     );
 }
@@ -63,7 +62,7 @@ fn successive_commits_and_reflog_subjects_match_git() {
     ];
     for (round, message) in messages.iter().enumerate() {
         stage_both(&twin, &[("tracked.txt", &format!("round {round}\n"))]);
-        assert!(matches!(twin.commit(message, false), Outcome::Done(_)));
+        assert!(matches!(twin.commit(message), Outcome::Done(_)));
     }
 }
 
@@ -87,69 +86,41 @@ fn commit_cleanup_modes_match_git() {
         }
         stage_both(&twin, &[("tracked.txt", "changed\n")]);
         assert!(
-            matches!(twin.commit(message, false), Outcome::Done(_)),
+            matches!(twin.commit(message), Outcome::Done(_)),
             "cleanup {mode:?}"
         );
-        assert!(matches!(twin.commit("again", false), Outcome::Failed(_)));
+        assert!(matches!(twin.commit("again"), Outcome::Failed(_)));
     }
 }
 
 #[test]
-fn nothing_to_commit_is_refused_like_git_with_and_without_all() {
+fn nothing_to_commit_is_refused_like_git() {
     hermetic!();
     let twin = twin(seeded);
-    for all in [false, true] {
-        assert_eq!(
-            twin.commit("empty", all),
-            Outcome::Failed(ErrorCode::GitCommandFailed)
-        );
-    }
-    write(&twin.native, "untracked.txt", "u\n");
-    write(&twin.cli, "untracked.txt", "u\n");
     assert_eq!(
-        twin.commit("untracked only", true),
+        twin.commit("empty"),
         Outcome::Failed(ErrorCode::GitCommandFailed)
     );
 }
 
 #[test]
-fn commit_uses_the_index_and_all_stages_tracked_changes_only() {
+fn commit_takes_the_index_and_not_the_files() {
     hermetic!();
     let twin = twin(seeded);
-    stage_both(&twin, &[("tracked.txt", "staged\n")]);
-    twin.both(|path| write(path, "tracked.txt", "unstaged on top\n"));
-    assert!(matches!(twin.commit("indexed", false), Outcome::Done(_)));
-
-    stage_both(&twin, &[("added.txt", "added and staged\n")]);
+    stage_both(
+        &twin,
+        &[("tracked.txt", "staged\n"), ("added.txt", "added\n")],
+    );
     twin.both(|path| {
-        write(path, "tracked.txt", "all this\n");
+        write(path, "tracked.txt", "unstaged on top\n");
         write(path, "untracked.txt", "never staged\n");
         fs::remove_file(path.join("other.txt")).unwrap();
     });
-    assert!(matches!(twin.commit("all", true), Outcome::Done(_)));
+    assert!(matches!(twin.commit("indexed"), Outcome::Done(_)));
     assert_eq!(
-        git(&twin.native, &["ls-files"]),
-        git(&twin.cli, &["ls-files"])
+        git(&twin.native, &["ls-tree", "--name-only", "HEAD"]),
+        "added.txt\nother.txt\ntracked.txt"
     );
-    assert!(!git(&twin.native, &["ls-files"]).contains("untracked.txt"));
-    assert!(git(&twin.native, &["ls-files"]).contains("added.txt"));
-}
-
-cfg_if::cfg_if! {
-    if #[cfg(unix)] {
-        #[test]
-        fn all_records_a_mode_change_like_git() {
-            use std::os::unix::fs::PermissionsExt;
-            hermetic!();
-            let twin = twin(seeded);
-            twin.both(|path| {
-                let file = path.join("tracked.txt");
-                fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-            });
-            assert!(matches!(twin.commit("chmod", true), Outcome::Done(_)));
-            assert!(git(&twin.native, &["ls-tree", "HEAD", "tracked.txt"]).starts_with("100755"));
-        }
-    }
 }
 
 #[test]
@@ -160,10 +131,7 @@ fn commit_on_a_detached_head_matches_git() {
         git(path, &["checkout", "-q", "--detach"]);
     });
     stage_both(&twin, &[("tracked.txt", "detached\n")]);
-    assert!(matches!(
-        twin.commit("on detached head", false),
-        Outcome::Done(_)
-    ));
+    assert!(matches!(twin.commit("on detached head"), Outcome::Done(_)));
     assert_eq!(
         git(&twin.native, &["rev-parse", "--abbrev-ref", "HEAD"]),
         "HEAD"
@@ -186,7 +154,7 @@ fn local_identity_keys_and_include_if_match_git() {
         );
     });
     stage_both(&twin, &[("tracked.txt", "role keys\n")]);
-    assert!(matches!(twin.commit("roles", false), Outcome::Done(_)));
+    assert!(matches!(twin.commit("roles"), Outcome::Done(_)));
 
     let include = twin.native.parent().unwrap().join("included.gitconfig");
     fs::write(
@@ -209,14 +177,14 @@ fn local_identity_keys_and_include_if_match_git() {
     cfg_if::cfg_if! {
         if #[cfg(windows)] {
             assert!(matches!(
-                twin.auto.commit_route(&twin.native, "include", false),
-                Route::Cli(crate::native_commit::route::CliReason::Config(_))
+                twin.auto.commit_route(&twin.native, "include"),
+                Route::Git(crate::native_commit::reason::Why::Config(_))
             ));
-            let native = twin.auto.commit(&twin.native, "include", false).unwrap();
-            let cli = twin.cli_only.commit(&twin.cli, "include", false).unwrap();
+            let native = twin.auto.commit(&twin.native, "include").unwrap();
+            let cli = twin.cli_only.commit(&twin.cli, "include").unwrap();
             assert_eq!(native.commit, cli.commit);
         } else {
-            assert!(matches!(twin.commit("include", false), Outcome::Done(_)));
+            assert!(matches!(twin.commit("include"), Outcome::Done(_)));
         }
     }
     assert!(git(&twin.native, &["log", "-1", "--format=%an <%ae>"]).contains("Included Name"));
@@ -246,12 +214,9 @@ fn commit_in_a_linked_worktree_matches_git() {
             link
         })
         .collect();
-    assert_eq!(
-        twin.auto.commit_route(&links[0], "linked", false),
-        Route::Native
-    );
-    let native = twin.auto.commit(&links[0], "linked", false).unwrap();
-    let cli = twin.cli_only.commit(&links[1], "linked", false).unwrap();
+    assert_eq!(twin.auto.commit_route(&links[0], "linked"), Route::Native);
+    let native = twin.auto.commit(&links[0], "linked").unwrap();
+    let cli = twin.cli_only.commit(&links[1], "linked").unwrap();
     assert_eq!(native.commit, cli.commit);
     assert_eq!(snapshot(&links[0]), snapshot(&links[1]));
     twin.assert_same("after the linked worktree commit");

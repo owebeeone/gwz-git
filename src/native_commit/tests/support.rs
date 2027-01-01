@@ -9,8 +9,6 @@ use tempfile::TempDir;
 
 use super::compat::ErrorCode;
 use super::compat::*;
-use crate::native_commit::Route;
-use crate::native_commit::RoutePolicy;
 
 pub(super) const AUTHOR_DATE: &str = "2001-02-03T04:05:06 +0530";
 pub(super) const COMMITTER_DATE: &str = "2002-03-04T05:06:07 -0700";
@@ -164,8 +162,6 @@ pub(super) struct Twin {
     pub(super) cli: PathBuf,
     pub(super) auto: Git2Backend,
     pub(super) cli_only: Git2Backend,
-    /// The kept native `commit -a`, which the default route never reaches.
-    pub(super) native_all: Git2Backend,
 }
 
 /// A repository born the way gwz births one, with a local identity and one
@@ -210,15 +206,13 @@ pub(super) fn twin(setup: impl Fn(&Path)) -> Twin {
         setup(path);
     }
     let auto = Git2Backend::new();
-    let cli_only = auto.with_route_policy(RoutePolicy::CLI_ONLY);
-    let native_all = auto.with_route_policy(RoutePolicy::NATIVE_ALL);
+    let cli_only = auto.with_only_git(true);
     let twin = Twin {
         _dir: dir,
         native,
         cli,
         auto,
         cli_only,
-        native_all,
     };
     twin.assert_same("after setup");
     twin
@@ -330,48 +324,33 @@ impl Twin {
         );
     }
 
-    /// Commit on both and require the native one to be on the native route.
-    /// A `commit -a` is Git's on the default route; this requires that, and
-    /// then runs the kept native `-a` code against Git so it does not rot.
-    pub(super) fn commit(&self, message: &str, all: bool) -> Outcome {
-        let native_backend = if all {
-            assert!(
-                matches!(
-                    self.auto.commit_route(&self.native, message, all),
-                    Route::Cli(crate::native_commit::route::CliReason::AllCommit(_))
-                ),
-                "commit -a {message:?} should be Git's"
-            );
-            &self.native_all
-        } else {
-            &self.auto
-        };
+    /// Commits on both, and requires that the first did it without Git.
+    pub(super) fn commit(&self, message: &str) -> Outcome {
         assert_eq!(
-            native_backend.commit_route(&self.native, message, all),
+            self.auto.commit_route(&self.native, message),
             Route::Native,
-            "commit {message:?} (all={all}) should be native"
+            "commit {message:?} should be native"
         );
-        let native = native_backend.commit(&self.native, message, all);
-        let cli = self.cli_only.commit(&self.cli, message, all);
+        let native = self.auto.commit(&self.native, message);
+        let cli = self.cli_only.commit(&self.cli, message);
         let outcome = |result: super::compat::ModelResult<GitCommitResult>| match result {
             Ok(done) => Outcome::Done(done.commit),
             Err(error) => Outcome::Failed(error.code),
         };
         let (native, cli) = (outcome(native), outcome(cli));
-        assert_eq!(native, cli, "commit {message:?} (all={all}) outcome");
-        self.assert_same(&format!("after commit {message:?} (all={all})"));
+        assert_eq!(native, cli, "commit {message:?} outcome");
+        self.assert_same(&format!("after commit {message:?}"));
         native
     }
 
     pub(super) fn tag_create(&self, name: &str, message: Option<&str>) -> Outcome {
         assert_eq!(
-            self.auto
-                .tag_create_route(&self.native, name, message, false),
+            self.auto.tag_create_route(&self.native, name, message),
             Route::Native,
             "tag {name} should be native"
         );
-        let native = self.auto.tag_create(&self.native, name, message, false);
-        let cli = self.cli_only.tag_create(&self.cli, name, message, false);
+        let native = self.auto.tag_create(&self.native, name, message);
+        let cli = self.cli_only.tag_create(&self.cli, name, message);
         let outcome = |result: super::compat::ModelResult<GitTagResult>| match result {
             Ok(done) => Outcome::Done(done.commit),
             Err(error) => Outcome::Failed(error.code),
@@ -432,24 +411,12 @@ impl Lab {
         git(&self.path, &["add", "tracked.txt"]);
     }
 
-    /// Change a tracked file without staging it, for `commit -a`.
-    pub(super) fn dirty_change(&self) {
-        write(&self.path, "tracked.txt", "dirty\n");
-    }
-
     pub(super) fn config(&self, key: &str, value: &str) {
         git(&self.path, &["config", key, value]);
     }
 
-    pub(super) fn commit_route(&self, all: bool) -> Route {
-        self.backend.commit_route(&self.path, "message", all)
-    }
-
-    /// The route of `commit -a` under the policy that reaches the kept native code.
-    pub(super) fn native_all_route(&self) -> Route {
-        self.backend
-            .with_route_policy(RoutePolicy::NATIVE_ALL)
-            .commit_route(&self.path, "message", true)
+    pub(super) fn commit_route(&self) -> Route {
+        self.backend.commit_route(&self.path, "message")
     }
 
     pub(super) fn head(&self) -> String {

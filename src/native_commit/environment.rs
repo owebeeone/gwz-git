@@ -8,10 +8,9 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 
-/// Git variables whose value cannot change what a native commit or tag
-/// writes. Any other `GIT_*` variable sends the operation to the Git CLI
-/// (so do `GIT_ATTR_*`, which change how `commit -a` stores content, and
-/// `GIT_TEST_*`, which Git defines to change its behaviour).
+/// Git variables whose value cannot change what a commit or tag
+/// writes. Any other `GIT_*` variable leaves the work to Git
+/// (so do `GIT_ATTR_*`, and `GIT_TEST_*`, which Git defines to change its behaviour).
 const IRRELEVANT_PREFIXES: &[&str] = &[
     "GIT_TRACE",
     "GIT_CURL_",
@@ -37,11 +36,11 @@ const IRRELEVANT_PREFIXES: &[&str] = &[
     "GIT_NO_LAZY_FETCH",
 ];
 
-/// Other variables kept: the search path the CLI route finds `git` on, and
+/// Other variables kept: the search path that leads to `git`, and
 /// where Windows keeps Git's machine-wide configuration.
 const SYSTEM_PATHS: &[&str] = &["PATH", "PROGRAMDATA"];
 
-/// Variables the native route reads itself.
+/// Variables that are read here.
 const READ_NAMES: &[&str] = &[
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",
@@ -105,7 +104,7 @@ impl GitEnvironment {
         self.vars.contains_key(name)
     }
 
-    /// The first set variable that native cannot honour, if any.
+    /// The first set variable whose effect is not known here, if any.
     pub(super) fn unsupported(&self) -> Option<&str> {
         self.vars.keys().map(String::as_str).find(|name| {
             *name != "EMAIL"
@@ -138,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_names_the_first_variable_native_cannot_honour() {
+    fn unsupported_names_the_first_variable_whose_effect_is_not_known() {
         let ok = GitEnvironment::from_vars([
             ("GIT_AUTHOR_NAME", "A"),
             ("GIT_CONFIG_GLOBAL", "/g"),

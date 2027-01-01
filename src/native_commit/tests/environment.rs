@@ -7,8 +7,7 @@ use std::path::Path;
 use super::compat::ErrorCode;
 use super::compat::*;
 use super::support::*;
-use crate::native_commit::Route;
-use crate::native_commit::route::CliReason;
+use crate::native_commit::reason::Why;
 
 const PREFIX: &str = "native_commit::tests::environment::";
 
@@ -55,10 +54,7 @@ fn author_and_committer_variables_child() {
     }
     let twin = twin(seeded);
     stage(&twin);
-    assert!(matches!(
-        twin.commit("env identity", false),
-        Outcome::Done(_)
-    ));
+    assert!(matches!(twin.commit("env identity"), Outcome::Done(_)));
     assert_eq!(
         authors(&twin.native),
         "Env Author|env-author@example.invalid|981153306 +0530|Env Committer|env-committer@example.invalid|1015243567 -0700"
@@ -97,7 +93,7 @@ fn date_forms_child() {
     }
     let twin = twin(seeded);
     stage(&twin);
-    assert!(matches!(twin.commit("dated", false), Outcome::Done(_)));
+    assert!(matches!(twin.commit("dated"), Outcome::Done(_)));
     twin.tag_create("dated-tag", Some("dated"));
 }
 
@@ -143,12 +139,12 @@ fn other_date_forms_child() {
     git(&path, &["add", "tracked.txt"]);
     let backend = Git2Backend::new();
     assert!(matches!(
-        backend.commit_route(&path, "m", false),
-        Route::Cli(CliReason::Identity(_))
+        backend.commit_route(&path, "m"),
+        Route::Git(Why::Identity(_))
     ));
     // The odd date is Git's to read: here Git refuses or reads it, and the
     // backend returns what Git did.
-    let result = backend.commit(&path, "git reads the date", false);
+    let result = backend.commit(&path, "git reads the date");
     let direct = std::process::Command::new("git")
         .arg("-C")
         .arg(&path)
@@ -182,10 +178,7 @@ fn global_identity_child() {
         git(path, &["commit", "-q", "-m", "base"]);
     });
     stage(&twin);
-    assert!(matches!(
-        twin.commit("global only", false),
-        Outcome::Done(_)
-    ));
+    assert!(matches!(twin.commit("global only"), Outcome::Done(_)));
     assert!(authors(&twin.native).starts_with("Global User|global@example.invalid|"));
     assert!(matches!(
         twin.tag_create("global-tag", Some("global")),
@@ -214,11 +207,11 @@ fn environment_configuration_child() {
     git(&lab.path, &["config", "--unset", "user.name"]);
     lab.stage_change();
     assert!(matches!(
-        lab.commit_route(false),
-        Route::Cli(CliReason::Environment(_))
+        lab.commit_route(),
+        Route::Git(Why::Environment(_))
     ));
     lab.backend
-        .commit(&lab.path, "named by the environment", false)
+        .commit(&lab.path, "named by the environment")
         .unwrap();
     assert!(git(&lab.path, &["log", "-1", "--format=%an"]).contains("Config From Environment"));
 }
@@ -240,19 +233,10 @@ fn missing_identity_child() {
         git(path, &["config", "user.useConfigOnly", "true"]);
     });
     stage(&twin);
-    let route = twin.auto.commit_route(&twin.native, "no identity", false);
-    assert!(
-        matches!(route, Route::Cli(CliReason::Identity(_))),
-        "{route:?}"
-    );
-    let native = twin
-        .auto
-        .commit(&twin.native, "no identity", false)
-        .unwrap_err();
-    let cli = twin
-        .cli_only
-        .commit(&twin.cli, "no identity", false)
-        .unwrap_err();
+    let route = twin.auto.commit_route(&twin.native, "no identity");
+    assert!(matches!(route, Route::Git(Why::Identity(_))), "{route:?}");
+    let native = twin.auto.commit(&twin.native, "no identity").unwrap_err();
+    let cli = twin.cli_only.commit(&twin.cli, "no identity").unwrap_err();
     assert_eq!(native.code, cli.code);
     assert_eq!(native.code, ErrorCode::GitCommandFailed);
     twin.assert_same("after the refused commit");
@@ -277,11 +261,11 @@ fn email_variable_child() {
     });
     stage(&twin);
     assert!(matches!(
-        twin.auto.commit_route(&twin.native, "email", false),
-        Route::Cli(CliReason::Identity(_))
+        twin.auto.commit_route(&twin.native, "email"),
+        Route::Git(Why::Identity(_))
     ));
-    let native = twin.auto.commit(&twin.native, "email", false).unwrap();
-    let cli = twin.cli_only.commit(&twin.cli, "email", false).unwrap();
+    let native = twin.auto.commit(&twin.native, "email").unwrap();
+    let cli = twin.cli_only.commit(&twin.cli, "email").unwrap();
     assert_eq!(native.commit, cli.commit);
     assert!(authors(&twin.native).contains("from-email-variable@example.invalid"));
 }
@@ -295,7 +279,7 @@ fn system_file(dir: &tempfile::TempDir, text: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn system_level_signing_picks_the_cli() {
+fn system_level_signing_is_for_git() {
     let dir = tempfile::TempDir::new().unwrap();
     let file = system_file(
         &dir,
@@ -318,18 +302,17 @@ fn system_signing_child() {
     let lab = lab();
     lab.stage_change();
     assert!(matches!(
-        lab.commit_route(false),
-        Route::Cli(CliReason::Signing("commit.gpgSign"))
+        lab.commit_route(),
+        Route::Git(Why::Signing("commit.gpgSign"))
     ));
     assert!(matches!(
-        lab.backend
-            .tag_create_route(&lab.path, "v1", Some("m"), false),
-        Route::Cli(CliReason::Signing("tag.gpgSign"))
+        lab.backend.tag_create_route(&lab.path, "v1", Some("m")),
+        Route::Git(Why::Signing("tag.gpgSign"))
     ));
 }
 
 #[test]
-fn system_level_hooks_path_picks_the_cli_and_the_hook_runs() {
+fn system_level_hooks_path_is_for_git_and_the_hook_runs() {
     let dir = tempfile::TempDir::new().unwrap();
     let hooks = dir.path().join("system-hooks");
     let marker = install_hook(&hooks, "pre-commit", dir.path());
@@ -357,11 +340,8 @@ fn system_hooks_path_child() {
     }
     let lab = lab();
     lab.stage_change();
-    assert!(matches!(
-        lab.commit_route(false),
-        Route::Cli(CliReason::Hook(_))
-    ));
+    assert!(matches!(lab.commit_route(), Route::Git(Why::Hook(_))));
     lab.backend
-        .commit(&lab.path, "hooked by system config", false)
+        .commit(&lab.path, "hooked by system config")
         .unwrap();
 }

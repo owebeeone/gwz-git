@@ -4,18 +4,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-2.0-or-later"
-publish = false
 repository = "https://github.com/owebeeone/gwz-git"
 description = "Single-repository Git behavior for GWZ"
 
 [workspace]
-
-[features]
-default = []
-# Test facilities that production consumers must not have: `RoutePolicy::CLI_ONLY` and
-# `Services::with_policy` (force the Git CLI route to compare it with the native one).
-# gwz-core enables it in [dev-dependencies] only.
-test-support = []
 
 [dependencies]
 cfg-if = "1"

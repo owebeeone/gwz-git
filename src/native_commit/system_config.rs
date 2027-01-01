@@ -1,30 +1,33 @@
-//! System-level Git configuration the native read must cover.
+//! System-level Git configuration, which Git and libgit2 may find in different files.
 //!
 //! libgit2 reads one system file (`/etc/gitconfig`, or the Git for Windows one
 //! it finds, and always `%PROGRAMDATA%/Git/config` on Windows) while the `git`
-//! the CLI route would run may read others: Homebrew's
+//! on the path may read others: Homebrew's
 //! `/opt/homebrew/etc/gitconfig`, a Linuxbrew, MacPorts, Nix or conda prefix,
 //! Apple's command-line-tools file, Git for Windows' `etc/gitconfig`. A key
-//! set in a file native does not read (a hooks path, signing, a filter, an
-//! identity) would change the result with no warning, and so would a key in a
-//! file only native reads. So the decision starts from the `git` itself: the
-//! first one on the snapshot's `PATH`, which is the one the CLI route runs.
-//! Native goes ahead only when every system file that `git` may read, and every
-//! file libgit2 reads, is the same file on both sides, and each can be read.
+//! set in a file libgit2 does not read (a hooks path, signing, an identity)
+//! would change the result with no warning, and so would a key in a file that
+//! only libgit2 reads. So the decision starts from the `git` itself: the first
+//! one on the snapshot's `PATH`, which is the one that the caller would run.
+//! The work is done here only when every system file that `git` may read, and
+//! every file libgit2 reads, is the same file on both sides, and each can be
+//! read. A file that only one side reads is no matter if nothing in it can
+//! change a commit or a tag, as in the files that Apple's and Homebrew's `git`
+//! come with: they name a credential helper. With no `git` at all there is
+//! nothing to differ from, and what libgit2 reads is the configuration.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::environment::GitEnvironment;
-use super::route::CliReason;
+use super::reason::Why;
 
-/// Why the CLI is used when no `git` can be resolved.
-const NO_GIT: &str = "no git on PATH";
-/// Why the CLI is used when the `git` found has no derivable prefix.
+/// An entry of `PATH` before the first `git` depends on the current folder.
+const UNCLEAR: &str = "which git PATH leads to depends on the current folder";
 const NO_PREFIX: &str = "no prefix for the git on PATH";
-const GIT_ONLY: &str = "the git on PATH reads it and native does not";
-const NATIVE_ONLY: &str = "native reads it and the git on PATH does not";
-const ALWAYS: &str = "native reads it whatever GIT_CONFIG_NOSYSTEM says";
+const GIT_ONLY: &str = "the git on PATH reads it and libgit2 does not";
+const NATIVE_ONLY: &str = "libgit2 reads it and the git on PATH does not";
+const ALWAYS: &str = "libgit2 reads it whatever GIT_CONFIG_NOSYSTEM says";
 const UNREADABLE: &str = "system file unreadable";
 
 /// The platform conventions a `git`'s system file follows.
@@ -51,21 +54,28 @@ impl Host {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct GitFiles {
     /// Files this `git` certainly reads. A file libgit2 reads that is not one
-    /// of these may change only the native result.
+    /// of these may change only the result of libgit2.
     reads: Vec<PathBuf>,
     /// Files this `git` may read: `reads` and the other places a prefix of
     /// this `git` keeps a system file. One that exists and that libgit2 does
-    /// not read may change only the CLI's result.
+    /// not read may change only the result of Git.
     may_read: Vec<PathBuf>,
 }
 
-/// What the route decision knows of the system configuration.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The `git` that the caller would run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Found<T> {
+    One(T),
+    /// There is none.
+    Nothing,
+    /// Nobody can say, and why.
+    Unclear(&'static str),
+}
+
+/// What the decision knows of the system configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SystemView {
-    /// The `git` the CLI route would run; `None` when none resolves.
-    git: Option<GitFiles>,
-    /// Why `git` is `None`.
-    git_missing: &'static str,
+    git: Found<GitFiles>,
     /// Files libgit2 reads.
     covered: Vec<PathBuf>,
     /// Files libgit2 reads even when `GIT_CONFIG_NOSYSTEM` is true.
@@ -88,25 +98,26 @@ fn is_program(path: &Path) -> bool {
     }
 }
 
-/// The first `git` on `path`, as the CLI route's `Command::new("git")` finds
-/// it. A directory that depends on the working directory, met before any
-/// `git`, leaves the answer open (`None`).
-fn find_git(path: Option<&OsStr>, host: Host) -> Option<PathBuf> {
+/// The first `git` on `path`, as `Command::new("git")` finds it.
+fn find_git(path: Option<&OsStr>, host: Host) -> Found<PathBuf> {
     let name = if host == Host::Windows {
         "git.exe"
     } else {
         "git"
     };
-    for directory in std::env::split_paths(path?) {
+    // Without `PATH` the systems other than Windows look in these two.
+    let usual = (host != Host::Windows).then_some(OsStr::new("/usr/bin:/bin"));
+    let path = path.or(usual);
+    for directory in path.into_iter().flat_map(std::env::split_paths) {
         if !directory.is_absolute() {
-            return None;
+            return Found::Unclear(UNCLEAR);
         }
         let candidate = directory.join(name);
         if is_program(&candidate) {
-            return Some(candidate);
+            return Found::One(candidate);
         }
     }
-    None
+    Found::Nothing
 }
 
 /// The directory above the one holding `program`.
@@ -253,21 +264,18 @@ impl SystemView {
     /// Read what the decision needs from the snapshot and this machine.
     pub(super) fn read(env: &GitEnvironment) -> Self {
         let host = Host::current();
-        let program = find_git(env.get("PATH"), host);
-        let (git, git_missing) = match &program {
-            None => (None, NO_GIT),
-            Some(program) => {
+        let git = match find_git(env.get("PATH"), host) {
+            Found::One(program) => {
                 let resolved = program.canonicalize().ok();
                 let data = program_data(env);
-                match derive(program, resolved.as_deref(), host, data.as_deref()) {
-                    Some(files) => (Some(files), ""),
-                    None => (None, NO_PREFIX),
-                }
+                let files = derive(&program, resolved.as_deref(), host, data.as_deref());
+                files.map_or(Found::Unclear(NO_PREFIX), Found::One)
             }
+            Found::Nothing => Found::Nothing,
+            Found::Unclear(why) => Found::Unclear(why),
         };
         Self {
             git,
-            git_missing,
             covered: covered(env),
             always: always(env),
         }
@@ -304,24 +312,84 @@ fn no_system(env: &GitEnvironment) -> Option<bool> {
     }
 }
 
-fn system_file(why: &'static str, path: &Path) -> CliReason {
-    CliReason::SystemFile {
+fn system_file(why: &'static str, path: &Path) -> Why {
+    Why::SystemFile {
         why,
         path: path.to_owned(),
     }
 }
 
-/// Fail safe: native goes ahead only when the system files the `git` on `PATH`
-/// may read and the files libgit2 reads are the same files, and each that
-/// exists can be read.
-pub(super) fn check(env: &GitEnvironment, view: &SystemView) -> Result<(), CliReason> {
+/// Whether nothing that `path` sets can change a commit of the index or a tag.
+fn says_nothing_of_commits(path: &Path) -> bool {
+    const SECTIONS: [&str; 30] = [
+        "advice",
+        "alias",
+        "clone",
+        "color",
+        "column",
+        "credential",
+        "diff",
+        "difftool",
+        "fetch",
+        "filter",
+        "gc",
+        "grep",
+        "gui",
+        "help",
+        "http",
+        "init",
+        "interactive",
+        "lfs",
+        "log",
+        "man",
+        "maintenance",
+        "merge",
+        "mergetool",
+        "pack",
+        "pager",
+        "protocol",
+        "pull",
+        "push",
+        "rebase",
+        "status",
+    ];
+    const OF_CORE: [&str; 7] = [
+        "core.askpass",
+        "core.autocrlf",
+        "core.editor",
+        "core.excludesfile",
+        "core.fscache",
+        "core.pager",
+        "core.symlinks",
+    ];
+    let Ok(config) = git2::Config::open(path) else {
+        return false;
+    };
+    let Ok(entries) = config.entries(None) else {
+        return false;
+    };
+    let mut all = true;
+    let read = entries.for_each(|entry| {
+        all &= entry.name().is_ok_and(|name| {
+            let section = name.split('.').next().unwrap_or_default();
+            SECTIONS.contains(&section) || OF_CORE.contains(&name)
+        });
+    });
+    read.is_ok() && all
+}
+
+/// Fail safe: the work is done here only when the system files the `git` on
+/// `PATH` may read and the files libgit2 reads are the same files or say nothing
+/// of commits, and each that exists can be read.
+pub(super) fn check(env: &GitEnvironment, view: &SystemView) -> Result<(), Why> {
     let Some(skip) = no_system(env) else {
-        return Err(CliReason::SystemConfig("GIT_CONFIG_NOSYSTEM value"));
+        return Err(Why::SystemConfig("GIT_CONFIG_NOSYSTEM value"));
     };
     if skip {
         // Git reads no system file. libgit2 also reads none, except a file
         // it always reads (Windows: `%PROGRAMDATA%/Git/config`).
-        return match view.always.iter().find(|path| exists(path)) {
+        let mut always = view.always.iter();
+        return match always.find(|path| exists(path) && !says_nothing_of_commits(path)) {
             Some(path) => Err(system_file(ALWAYS, path)),
             None => Ok(()),
         };
@@ -332,29 +400,28 @@ pub(super) fn check(env: &GitEnvironment, view: &SystemView) -> Result<(), CliRe
         return if !exists(path) || readable(path) {
             Ok(())
         } else {
-            Err(CliReason::SystemConfig("GIT_CONFIG_SYSTEM file unreadable"))
+            Err(Why::SystemConfig("GIT_CONFIG_SYSTEM file unreadable"))
         };
     }
-    let Some(git) = &view.git else {
-        return Err(CliReason::SystemConfig(view.git_missing));
+    let (reads, may_read) = match &view.git {
+        Found::One(git) => (&git.reads, git.may_read.as_slice()),
+        Found::Nothing => (&view.covered, [].as_slice()),
+        Found::Unclear(why) => return Err(Why::SystemConfig(why)),
     };
-    for path in git.may_read.iter().filter(|path| exists(path)) {
-        if !readable(path) {
-            return Err(system_file(UNREADABLE, path));
+    let differs = |mine: &[PathBuf], theirs: &[PathBuf], why| {
+        for path in mine.iter().filter(|path| exists(path)) {
+            if !readable(path) {
+                return Err(system_file(UNREADABLE, path));
+            }
+            let shared = theirs.iter().any(|known| same_file(known, path));
+            if !shared && !says_nothing_of_commits(path) {
+                return Err(system_file(why, path));
+            }
         }
-        if !view.covered.iter().any(|known| same_file(known, path)) {
-            return Err(system_file(GIT_ONLY, path));
-        }
-    }
-    for path in view.covered.iter().filter(|path| exists(path)) {
-        if !readable(path) {
-            return Err(system_file(UNREADABLE, path));
-        }
-        if !git.reads.iter().any(|known| same_file(known, path)) {
-            return Err(system_file(NATIVE_ONLY, path));
-        }
-    }
-    Ok(())
+        Ok(())
+    };
+    differs(may_read, &view.covered, GIT_ONLY)?;
+    differs(&view.covered, reads, NATIVE_ONLY)
 }
 
 cfg_if::cfg_if! {

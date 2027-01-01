@@ -11,7 +11,6 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use super::compat::*;
-use crate::native_commit::RoutePolicy;
 
 const CHILD: &str = "GWZ_C1_IDENTITY_CHARACTERIZATION_CHILD";
 
@@ -84,27 +83,30 @@ fn route_test_path(module: &str, leaf: &str) -> String {
     format!("{below_crate}::{leaf}")
 }
 
-/// Run a test body once with the route rule (`auto`) and once with the Git CLI
-/// forced (`cli_only`), each in the clean child process with `$variables`.
+/// Run a test body once with the route rule and once with Git for
+/// everything, each in the clean child process with `$variables`.
 macro_rules! on_both_routes {
     ($body:ident, $variables:expr) => {
         mod $body {
             use super::*;
 
             #[test]
-            fn auto() {
-                if run_in_clean_child(&route_test_path(module_path!(), "auto"), $variables) {
+            fn without_git_if_it_can_be() {
+                if run_in_clean_child(
+                    &route_test_path(module_path!(), "without_git_if_it_can_be"),
+                    $variables,
+                ) {
                     return;
                 }
-                super::$body(RoutePolicy::AUTO);
+                super::$body(false);
             }
 
             #[test]
-            fn cli_only() {
-                if run_in_clean_child(&route_test_path(module_path!(), "cli_only"), $variables) {
+            fn with_git() {
+                if run_in_clean_child(&route_test_path(module_path!(), "with_git"), $variables) {
                     return;
                 }
-                super::$body(RoutePolicy::CLI_ONLY);
+                super::$body(true);
             }
         }
     };
@@ -113,11 +115,11 @@ macro_rules! on_both_routes {
 fn repository(
     label: &str,
     local_identity: Option<(&str, &str)>,
-    route: RoutePolicy,
+    only_git: bool,
 ) -> (TempDir, PathBuf, Git2Backend) {
     let temp = temp_dir(label);
     let path = temp.path().join(label);
-    let backend = Git2Backend::new().with_route_policy(route);
+    let backend = Git2Backend::new().with_only_git(only_git);
     backend.create_repo(&path).unwrap();
     let repo = git2::Repository::open(&path).unwrap();
     let mut config = repo.config().unwrap();
@@ -198,14 +200,14 @@ fn tagger_fields(path: &Path, name: &str) -> SignatureFields {
     signature_fields(&repo.find_tag(oid).unwrap().tagger().unwrap())
 }
 
-fn commit_identity_repository_precedes_global_body(route: RoutePolicy) {
+fn commit_identity_repository_precedes_global_body(only_git: bool) {
     let (_temp, path, backend) = repository(
         "c1-id-local",
         Some(("Repository User", "repository@example.invalid")),
-        route,
+        only_git,
     );
     stage(&path, &backend, b"identity\n");
-    let oid = backend.commit(&path, "identity", false).unwrap().commit;
+    let oid = backend.commit(&path, "identity").unwrap().commit;
     let (author, committer) = commit_signatures(&path, &oid);
     assert_eq!(author.0, b"Repository User");
     assert_eq!(author.1, b"repository@example.invalid");
@@ -215,21 +217,21 @@ fn commit_identity_repository_precedes_global_body(route: RoutePolicy) {
 
 on_both_routes!(commit_identity_repository_precedes_global_body, &[]);
 
-fn commit_author_environment_precedes_local_identity_body(route: RoutePolicy) {
+fn commit_author_environment_precedes_local_identity_body(only_git: bool) {
     let (_temp, path, backend) = repository(
         "c1-id-author-env",
         Some(("Repository User", "repository@example.invalid")),
-        route,
+        only_git,
     );
     stage(&path, &backend, b"identity\n");
-    let oid = backend.commit(&path, "identity", false).unwrap().commit;
+    let oid = backend.commit(&path, "identity").unwrap().commit;
     let (author, committer) = commit_signatures(&path, &oid);
     assert_eq!(author.0, b"Environment Author");
     assert_eq!(author.1, b"environment-author@example.invalid");
     assert_eq!(committer.0, b"Repository User");
     assert_eq!(committer.1, b"repository@example.invalid");
     backend
-        .tag_create(&path, "author-env-tag", Some("tag"), false)
+        .tag_create(&path, "author-env-tag", Some("tag"))
         .unwrap();
     let tagger = tagger_fields(&path, "author-env-tag");
     assert_eq!(tagger.0, b"Repository User");
@@ -244,21 +246,21 @@ on_both_routes!(
     ]
 );
 
-fn commit_committer_environment_precedes_local_identity_body(route: RoutePolicy) {
+fn commit_committer_environment_precedes_local_identity_body(only_git: bool) {
     let (_temp, path, backend) = repository(
         "c1-id-committer-env",
         Some(("Repository User", "repository@example.invalid")),
-        route,
+        only_git,
     );
     stage(&path, &backend, b"identity\n");
-    let commit_oid = backend.commit(&path, "identity", false).unwrap().commit;
+    let commit_oid = backend.commit(&path, "identity").unwrap().commit;
     let (author, committer) = commit_signatures(&path, &commit_oid);
     assert_eq!(author.0, b"Repository User");
     assert_eq!(author.1, b"repository@example.invalid");
     assert_eq!(committer.0, b"Environment Committer");
     assert_eq!(committer.1, b"environment-committer@example.invalid");
     backend
-        .tag_create(&path, "committer-env-tag", Some("tag"), false)
+        .tag_create(&path, "committer-env-tag", Some("tag"))
         .unwrap();
     let tagger = tagger_fields(&path, "committer-env-tag");
     assert_eq!(tagger.0, b"Environment Committer");
@@ -276,12 +278,10 @@ on_both_routes!(
     ]
 );
 
-fn commit_and_tag_identity_use_hermetic_global_config_without_local_values_body(
-    route: RoutePolicy,
-) {
-    let (_temp, path, backend) = repository("c1-id-global", None, route);
+fn commit_and_tag_identity_use_hermetic_global_config_without_local_values_body(only_git: bool) {
+    let (_temp, path, backend) = repository("c1-id-global", None, only_git);
     stage(&path, &backend, b"global\n");
-    let commit_oid = backend.commit(&path, "global", false).unwrap().commit;
+    let commit_oid = backend.commit(&path, "global").unwrap().commit;
     let (author, committer) = commit_signatures(&path, &commit_oid);
     assert_eq!(author.0, b"Global User");
     assert_eq!(author.1, b"global@example.invalid");
@@ -289,7 +289,7 @@ fn commit_and_tag_identity_use_hermetic_global_config_without_local_values_body(
     assert_eq!(committer.1, b"global@example.invalid");
 
     let tag_result = backend
-        .tag_create(&path, "global-tag", Some("tag message"), false)
+        .tag_create(&path, "global-tag", Some("tag message"))
         .unwrap();
     let repo = git2::Repository::open(&path).unwrap();
     let tag_oid = repo
@@ -310,24 +310,20 @@ on_both_routes!(
     &[]
 );
 
-fn commit_dates_preserve_author_and_committer_environment_values_body(route: RoutePolicy) {
-    let (_temp, path, backend) = repository("c1-date", None, route);
+fn commit_dates_preserve_author_and_committer_environment_values_body(only_git: bool) {
+    let (_temp, path, backend) = repository("c1-date", None, only_git);
     stage(&path, &backend, b"date\n");
-    let oid = backend.commit(&path, "date", false).unwrap().commit;
+    let oid = backend.commit(&path, "date").unwrap().commit;
     let (author, committer) = commit_signatures(&path, &oid);
     assert_eq!(author.2, 981_153_306);
     assert_eq!(author.3, 330);
     assert_eq!(committer.2, 1_015_243_567);
     assert_eq!(committer.3, -420);
-    backend
-        .tag_create(&path, "date-tag", Some("date"), false)
-        .unwrap();
+    backend.tag_create(&path, "date-tag", Some("date")).unwrap();
     let tagger = tagger_fields(&path, "date-tag");
     assert_eq!(tagger.2, 1_015_243_567);
     assert_eq!(tagger.3, -420);
-    let light = backend
-        .tag_create(&path, "date-light", None, false)
-        .unwrap();
+    let light = backend.tag_create(&path, "date-light", None).unwrap();
     let repo = git2::Repository::open(&path).unwrap();
     let light_oid = repo
         .find_reference("refs/tags/date-light")
@@ -349,7 +345,7 @@ on_both_routes!(
     ]
 );
 
-fn commit_cleanup_default_strip_and_verbatim_are_stored_by_git_body(route: RoutePolicy) {
+fn commit_cleanup_default_strip_and_verbatim_are_stored_by_git_body(only_git: bool) {
     let message = "\n  body  \n# comment\nnext  \n\n";
     let cases = [
         ("default", None, b"  body\n# comment\nnext\n".as_slice()),
@@ -360,7 +356,7 @@ fn commit_cleanup_default_strip_and_verbatim_are_stored_by_git_body(route: Route
         let (_temp, path, backend) = repository(
             &format!("c1-cleanup-{label}"),
             Some(("Cleanup User", "cleanup@example.invalid")),
-            route,
+            only_git,
         );
         if let Some(cleanup) = cleanup {
             git2::Repository::open(&path)
@@ -371,7 +367,7 @@ fn commit_cleanup_default_strip_and_verbatim_are_stored_by_git_body(route: Route
                 .unwrap();
         }
         stage(&path, &backend, b"cleanup\n");
-        let oid = backend.commit(&path, message, false).unwrap().commit;
+        let oid = backend.commit(&path, message).unwrap().commit;
         assert_eq!(commit_message(&path, &oid), expected, "cleanup={label}");
     }
 }
@@ -381,14 +377,14 @@ on_both_routes!(
     &[]
 );
 
-fn empty_messages_preserve_refs_and_staged_content_but_refresh_index_body(route: RoutePolicy) {
+fn empty_messages_preserve_refs_and_staged_content_but_refresh_index_body(only_git: bool) {
     let (_temp, path, backend) = repository(
         "c1-empty",
         Some(("Empty User", "empty@example.invalid")),
-        route,
+        only_git,
     );
     stage(&path, &backend, b"base\n");
-    let base = backend.commit(&path, "base", false).unwrap().commit;
+    let base = backend.commit(&path, "base").unwrap().commit;
     stage(&path, &backend, b"pending\n");
     let index = path.join(".git").join("index");
     let head_ref = path.join(".git").join("refs/heads/main");
@@ -400,7 +396,7 @@ fn empty_messages_preserve_refs_and_staged_content_but_refresh_index_body(route:
     let before_staged_blob = staged_blob(&path);
     let before_worktree = fs::read(path.join("tracked.txt")).unwrap();
     for (attempt, message) in ["", "   "].into_iter().enumerate() {
-        let error = backend.commit(&path, message, false).unwrap_err();
+        let error = backend.commit(&path, message).unwrap_err();
         assert_eq!(error.code, ErrorCode::GitCommandFailed);
         assert_eq!(
             backend.head(&path).unwrap().commit.as_deref(),
